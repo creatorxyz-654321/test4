@@ -1,0 +1,215 @@
+name: Build ASI (RagdollJolt v2.7)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Plugin SDK
+        run: git clone --depth 1 https://github.com/DK22Pac/plugin-sdk.git C:\plugin-sdk
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Generate Plugin SDK projects with premake
+        shell: pwsh
+        run: |
+          $root = "C:\plugin-sdk"
+          $env:PLUGIN_SDK_DIR = $root
+          [Environment]::SetEnvironmentVariable("PLUGIN_SDK_DIR", $root, "Machine")
+          $pm = Get-ChildItem $root -Recurse -Filter premake5.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($pm) { $pmPath = $pm.FullName } else {
+            Invoke-WebRequest "https://github.com/premake/premake-core/releases/download/v5.0.0-beta2/premake-5.0.0-beta2-windows.zip" -OutFile pm.zip
+            Expand-Archive pm.zip C:\premake
+            $pmPath = "C:\premake\premake5.exe"
+          }
+          $lua = Get-ChildItem $root -Recurse -Filter premake5.lua -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $lua) { throw "No premake5.lua found in Plugin SDK" }
+          Push-Location $lua.DirectoryName
+          & $pmPath vs2022
+          Pop-Location
+
+      - name: Build Plugin SDK static library (GTA SA, x86)
+        shell: pwsh
+        run: |
+          $env:PLUGIN_SDK_DIR = "C:\plugin-sdk"
+          $proj = Get-ChildItem C:\plugin-sdk -Recurse -Filter plugin_sa.vcxproj | Select-Object -First 1
+          if (-not $proj) { throw "plugin_sa.vcxproj not found" }
+          msbuild $proj.FullName /p:Configuration=Release /p:Platform=Win32 /m
+
+      - name: Get Jolt Physics
+        run: git clone --depth 1 https://github.com/jrouwe/JoltPhysics.git C:\JoltPhysics
+
+      - name: Build Jolt (32-bit, SSE2 only, static runtime)
+        shell: pwsh
+        run: |
+          # Every CPU instruction-set option is OFF so it also runs on old CPUs (no AVX/SSE4 needed).
+          # Debug renderer, profiler, object stream and floating point exceptions are OFF so the library
+          # and our plugin agree on the same settings (Jolt refuses to start if they do not match).
+          cmake -S C:\JoltPhysics\Build -B C:\jolt_build -G "Visual Studio 17 2022" -A Win32 `
+            -DUSE_SSE4_1=OFF -DUSE_SSE4_2=OFF -DUSE_AVX=OFF -DUSE_AVX2=OFF -DUSE_AVX512=OFF `
+            -DUSE_LZCNT=OFF -DUSE_TZCNT=OFF -DUSE_F16C=OFF -DUSE_FMADD=OFF `
+            -DUSE_STATIC_MSVC_RUNTIME_LIBRARY=ON -DCPP_RTTI_ENABLED=ON -DINTERPROCEDURAL_OPTIMIZATION=OFF `
+            -DDEBUG_RENDERER_IN_DEBUG_AND_RELEASE=OFF -DPROFILER_IN_DEBUG_AND_RELEASE=OFF -DDOUBLE_PRECISION=OFF `
+            -DCROSS_PLATFORM_DETERMINISTIC=OFF -DFLOATING_POINT_EXCEPTIONS_ENABLED=OFF -DENABLE_OBJECT_STREAM=OFF `
+            -DFATAL_WARNINGS=OFF -DGENERATE_DEBUG_SYMBOLS=OFF `
+            -DTARGET_UNIT_TESTS=OFF -DTARGET_HELLO_WORLD=OFF -DTARGET_PERFORMANCE_TEST=OFF -DTARGET_SAMPLES=OFF -DTARGET_VIEWER=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build C:\jolt_build --config Release --target Jolt
+          if ($LASTEXITCODE -ne 0) { throw "Jolt build failed" }
+          Get-ChildItem C:\jolt_build -Recurse -Filter Jolt.lib | Select-Object -ExpandProperty FullName
+
+      - name: Scan SDK headers (writes out/sdk-scan.txt with the exact names this SDK uses)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $sdk = "C:\plugin-sdk"
+          New-Item -ItemType Directory -Force out | Out-Null
+          $outFile = "out\sdk-scan.txt"
+          "SDK scan" | Set-Content $outFile
+          function Scan($file, $pattern, $max) {
+            $f = Get-ChildItem $sdk -Recurse -Filter $file -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'plugin_sa|shared' } | Select-Object -First 1
+            if (-not $f) { Add-Content $outFile ("=== " + $file + " : NOT FOUND ==="); return }
+            Add-Content $outFile ("=== " + $file + " ===")
+            Select-String -Path $f.FullName -Pattern $pattern | Select-Object -First $max | ForEach-Object { Add-Content $outFile ("  " + $_.LineNumber + ": " + $_.Line.Trim()) }
+          }
+          Scan 'CPed.h' 'GetBonePosition|m_pRwClump|m_pRwObject|GetClump|m_matrix|m_vecMoveSpeed|m_fHealth|m_nPedFlags|m_pVehicle|m_fRotationCur|m_bUsesCollision|PreRender|Render' 40
+          Scan 'CEntity.h' 'm_pRwObject|m_pRwClump|m_bUsesCollision|PreRender|Render|UpdateRW|UpdateRpHAnim' 25
+          Scan 'CPlaceable.h' 'GetPosition|SetPosn|m_matrix|m_placement' 15
+          Scan 'CMatrix.h' 'right|up;|at;|pos;|UpdateRW' 15
+          Scan 'CPools.h' 'ms_pPedPool|GetPedRef|GetPed' 10
+          Scan 'CPool.h' 'm_nSize|GetAt|GetIndex|IsFreeSlotAtIndex' 10
+          Scan 'CWorld.h' 'ProcessLineOfSight|pIgnoreEntity' 10
+          $ev = Get-ChildItem $sdk -Recurse -Include '*Event*.h' -ErrorAction SilentlyContinue | Select-Object -First 6
+          foreach ($e in $ev) {
+            Add-Content $outFile ("=== " + $e.Name + " ===")
+            Select-String -Path $e.FullName -Pattern 'pedRenderEvent|pedSetModelEvent|drawingEvent|gameProcessEvent|processScriptsEvent|vehicleRenderEvent|class Events|namespace Events' | Select-Object -First 25 | ForEach-Object { Add-Content $outFile ("  " + $_.LineNumber + ": " + $_.Line.Trim()) }
+          }
+          Add-Content $outFile "=== skeleton functions anywhere in the SDK ==="
+          Get-ChildItem $sdk -Recurse -Include *.h -ErrorAction SilentlyContinue | Select-String -Pattern 'GetAnimHierarchyFromSkinClump|RpHAnimHierarchyGetMatrixArray|pMatrixArray' | Select-Object -First 12 | ForEach-Object { Add-Content $outFile ("  " + $_.Filename + ":" + $_.LineNumber + ": " + $_.Line.Trim()) }
+          Get-Content $outFile | ForEach-Object { Write-Host $_ }
+
+      - name: Compile RagdollJolt.asi (Plugin SDK + Jolt)
+        shell: pwsh
+        run: |
+          $sdk = "C:\plugin-sdk"
+          $lib = Get-ChildItem $sdk -Recurse -Filter plugin.lib | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
+          if (-not $lib) { $lib = Get-ChildItem $sdk -Recurse -Filter plugin.lib | Select-Object -First 1 }
+          if (-not $lib) { throw "plugin.lib not found" }
+
+          $proj = Get-ChildItem $sdk -Recurse -Filter plugin_sa.vcxproj | Select-Object -First 1
+          $pdir = $proj.DirectoryName
+          [xml]$x = Get-Content $proj.FullName
+          $ns = New-Object System.Xml.XmlNamespaceManager($x.NameTable)
+          $ns.AddNamespace('m', 'http://schemas.microsoft.com/developer/msbuild/2003')
+
+          $groups = $x.SelectNodes("//m:ItemDefinitionGroup[contains(@Condition,'Release') and contains(@Condition,'Win32')]", $ns)
+          if (-not $groups -or $groups.Count -eq 0) { $groups = $x.SelectNodes("//m:ItemDefinitionGroup[contains(@Condition,'Release')]", $ns) }
+
+          function Expand([string]$s) {
+            return $s.Replace('$(PLUGIN_SDK_DIR)', $sdk).Replace('$(ProjectDir)', "$pdir\").Replace('$(SolutionDir)', "$pdir\")
+          }
+
+          $incs = New-Object System.Collections.Generic.List[string]
+          $defs = New-Object System.Collections.Generic.List[string]
+          $opts = New-Object System.Collections.Generic.List[string]
+          $std = "/std:c++latest"
+          $rt = "/MT"
+
+          foreach ($g in $groups) {
+            $cl = $g.SelectSingleNode("m:ClCompile", $ns)
+            if (-not $cl) { continue }
+            $n = $cl.SelectSingleNode("m:PreprocessorDefinitions", $ns)
+            if ($n) { foreach ($d in ($n.InnerText -split ';')) { $d = $d.Trim(); if ($d -and $d -notmatch '%\(' -and $d -notmatch '\$\(') { $defs.Add($d) } } }
+            $n = $cl.SelectSingleNode("m:AdditionalIncludeDirectories", $ns)
+            if ($n) { foreach ($d in ($n.InnerText -split ';')) {
+                $d = Expand($d.Trim())
+                if (-not $d -or $d -match '%\(' -or $d -match '\$\(') { continue }
+                if (-not [System.IO.Path]::IsPathRooted($d)) { $d = Join-Path $pdir $d }
+                if (Test-Path $d) { $incs.Add((Resolve-Path $d).Path) } } }
+            $n = $cl.SelectSingleNode("m:LanguageStandard", $ns)
+            if ($n -and $n.InnerText -match 'stdcpp(\w+)') { $std = "/std:c++" + $Matches[1] }
+            $n = $cl.SelectSingleNode("m:RuntimeLibrary", $ns)
+            if ($n) { if ($n.InnerText -match 'DLL') { $rt = "/MD" } else { $rt = "/MT" } }
+            $n = $cl.SelectSingleNode("m:AdditionalOptions", $ns)
+            if ($n) { foreach ($o in ($n.InnerText -split '\s+')) { if ($o -match '^/(Zc|permissive|utf-8|bigobj)') { $opts.Add($o) } } }
+          }
+
+          # standard Plugin SDK include folders as a safety net
+          foreach ($d in @("$sdk\plugin_sa", "$sdk\plugin_sa\game_sa", "$sdk\shared", "$sdk\shared\game")) {
+            if ((Test-Path $d) -and -not ($incs -contains $d)) { $incs.Add($d) }
+          }
+          foreach ($d in @("GTASA", "PLUGIN_SGV_10US", "_CRT_SECURE_NO_WARNINGS")) { if (-not ($defs -contains $d)) { $defs.Add($d) } }
+
+          $rsp = @()
+          $rsp += $incs | Select-Object -Unique | ForEach-Object { "/I`"$_`"" }
+          $rsp += $defs | Select-Object -Unique | Where-Object { $_ -ne 'NDEBUG' -and $_ -ne '_DEBUG' } | ForEach-Object { "/D$_" }
+          $rsp += $opts | Select-Object -Unique
+          $rsp += $std
+          $rsp += $rt
+          # ---- Jolt: include path, the exact JPH_* settings the library was built with, and the library itself ----
+          $jv = Get-ChildItem C:\jolt_build -Recurse -Filter Jolt.vcxproj | Select-Object -First 1
+          if (-not $jv) { throw "Jolt.vcxproj not found" }
+          [xml]$jx = Get-Content $jv.FullName
+          $jns = New-Object System.Xml.XmlNamespaceManager($jx.NameTable)
+          $jns.AddNamespace('m', 'http://schemas.microsoft.com/developer/msbuild/2003')
+          $jdefs = New-Object System.Collections.Generic.List[string]
+          $jgroups = $jx.SelectNodes("//m:ItemDefinitionGroup[contains(@Condition,'Release') and contains(@Condition,'Win32')]", $jns)
+          foreach ($jg in $jgroups) {
+            $jcl = $jg.SelectSingleNode("m:ClCompile", $jns)
+            if (-not $jcl) { continue }
+            $jn = $jcl.SelectSingleNode("m:PreprocessorDefinitions", $jns)
+            if ($jn) { foreach ($d in ($jn.InnerText -split ';')) { $d = $d.Trim(); if ($d -match '^JPH_') { $jdefs.Add($d) } } }
+          }
+          $rsp += "/I`"C:\JoltPhysics`""
+          $rsp += $jdefs | Select-Object -Unique | ForEach-Object { "/D$_" }
+          $rsp += "/Zc:__cplusplus"
+          $jlib = Get-ChildItem C:\jolt_build -Recurse -Filter Jolt.lib | Where-Object { $_.FullName -match 'Release' } | Select-Object -First 1
+          if (-not $jlib) { $jlib = Get-ChildItem C:\jolt_build -Recurse -Filter Jolt.lib | Select-Object -First 1 }
+          if (-not $jlib) { throw "Jolt.lib not found" }
+          Write-Host "===== Jolt settings used for the plugin ====="
+          $jdefs | Select-Object -Unique | ForEach-Object { Write-Host $_ }
+          Write-Host "Jolt library: $($jlib.FullName)"
+          $rsp | Set-Content inc.rsp
+          Write-Host "===== compiler settings taken from plugin_sa.vcxproj ====="
+          Get-Content inc.rsp | ForEach-Object { Write-Host $_ }
+          Write-Host "===== library: $($lib.FullName) ====="
+
+          New-Item -ItemType Directory -Force out | Out-Null
+          cl /nologo /LD /O2 /EHsc "@inc.rsp" main.cpp /Fe:out\RagdollJolt.asi /link /MACHINE:X86 $lib.FullName $jlib.FullName d3d9.lib user32.lib winmm.lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          # RagdollJolt.asi + the INI (all v2.6 keys unchanged, v2.7 sections appended) + the notes for this version
+          if (Test-Path RagdollJolt.ini) { Copy-Item RagdollJolt.ini out\ }
+          if (Test-Path CHANGES-v2.7.md) { Copy-Item CHANGES-v2.7.md out\ }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RagdollJolt
+          path: out/
+
+  # Developer regression tests (Linux): the real main.cpp is compiled against a small mock of the GTA / Plugin SDK and the real Jolt Physics and
+  # run headless: hinge axes, joint limits, active ragdoll behaviour, face limiter, ragdoll lifecycle. They never block the ASI build above.
+  physics-tests:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ git
+
+      - name: Run the ragdoll regression tests
+        run: bash tests/run_tests.sh
