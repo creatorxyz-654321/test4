@@ -1,4 +1,4 @@
-name: Build ASI (RagdollJolt v2.7)
+name: Build ASI (RagdollJolt v2.8)
 
 on:
   workflow_dispatch:
@@ -189,9 +189,9 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          # RagdollJolt.asi + the INI (all v2.6 keys unchanged, v2.7 sections appended) + the notes for this version
+          # RagdollJolt.asi + the INI (all v2.6 keys unchanged, v2.7 + v2.8 sections appended) + the notes for this version
           if (Test-Path RagdollJolt.ini) { Copy-Item RagdollJolt.ini out\ }
-          if (Test-Path CHANGES-v2.7.md) { Copy-Item CHANGES-v2.7.md out\ }
+          if (Test-Path CHANGES-v2.8.md) { Copy-Item CHANGES-v2.8.md out\ }
 
       - uses: actions/upload-artifact@v4
         with:
