@@ -4048,13 +4048,13 @@ static void MeleeTick(CPed* player, DWORD now) {
         Rag* own = FindRag(a);
         if (own && own->phase == 0) { g_limbs.erase(a); continue; }          // a ragdolling ped does not punch
         CVector ap = PedPos(a);
-        bool near = false;
-        for (Rag* r : g_rags) if (r->phase == 0 && r->ped != a && r->hasPose) { CVector rp = PedPos(r->ped); if ((ap.x - rp.x) * (ap.x - rp.x) + (ap.y - rp.y) * (ap.y - rp.y) < 3.2f * 3.2f) { near = true; break; } }
+        bool closeToRag = false;                                               // (not "near": windows.h defines that as an empty macro)
+        for (Rag* r : g_rags) if (r->phase == 0 && r->ped != a && r->hasPose) { CVector rp = PedPos(r->ped); if ((ap.x - rp.x) * (ap.x - rp.x) + (ap.y - rp.y) * (ap.y - rp.y) < 3.2f * 3.2f) { closeToRag = true; break; } }
         LimbTrack& T = g_limbs[a]; T.seen = now;
         CVector bodyV(0, 0, 0);
         if (T.haveBody) bodyV = CVector((ap.x - T.body.x) / dt, (ap.y - T.body.y) / dt, (ap.z - T.body.z) / dt);
         T.body = ap; T.haveBody = true;
-        if (!near) { for (int k = 0; k < 5; k++) T.ok[k] = false; continue; }
+        if (!closeToRag) { for (int k = 0; k < 5; k++) T.ok[k] = false; continue; }
         const bool fighting = FightingImpl(a);
         const int wslot = PedActiveSlot(a);
         for (int k = 0; k < 5; k++) {
