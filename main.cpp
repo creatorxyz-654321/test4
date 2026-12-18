@@ -15,6 +15,13 @@
 //   * Script friendly: 00A1 (put actor at) moves the ragdoll, 083C (set velocity) pushes it.
 //     Exports: Ragdoll_Start / Ragdoll_Stop / Ragdoll_IsActive (bottom of this file).
 //
+// v2.8: DEATH PIPELINE (the mod no longer writes health = 0 itself: lethal damage queues the game's own CTaskComplexDie so the ped reaches PEDSTATE_DEAD and
+//   the game raises WASTED; a resurrected / respawned player releases the corpse), STEPPING (render pose interpolated between the last two physics steps, entity
+//   anchored on the smoothed centre of mass: camera jitter; vehicle-aware sub-stepping + speed limit: the car-hit stretching), HIT SYSTEM (bullets, punches, kicks
+//   and melee weapons against ragdolls, living and dead: impulse at the point of impact, damage, blood; the shot detection finally uses the Plugin SDK's real member
+//   names), RECOVERY (face limiter removed; the get-up blend works per body part so the jaw / brows always stay on the head), EUPHORIA-STYLE REACTIONS (hit-location
+//   reactions, vehicle brace, wall catch, muscle tone). See CHANGES-v2.8.md.
+//
 // v2.7: ANATOMICAL HINGES - the knee / elbow axis no longer depends on a front-vector sign test that flipped when the thigh was raised past
 //   horizontal (the knee could then fold 180 degrees FORWARD); the axis now comes from the body's own lateral axis carried along with the parent
 //   bone, or from the plane the joint is already bent in. ACTIVE RAGDOLL - Jolt joint motors + torques keep head / neck / spine / torso / pelvis /
@@ -87,6 +94,18 @@
   #define RD_HAS_WINFO 1
 #else
   #define RD_HAS_WINFO 0
+#endif
+#if __has_include("CTaskComplexDie.h")
+  #include "CTaskComplexDie.h"
+  #define RD_HAS_DIE 1
+#else
+  #define RD_HAS_DIE 0
+#endif
+#if __has_include("Fx_c.h")
+  #include "Fx_c.h"
+  #define RD_HAS_FX 1
+#else
+  #define RD_HAS_FX 0
 #endif
 #include "rphanim.h"
 
@@ -191,6 +210,10 @@ struct Cfg {
     float linDamp = 0.08f, angDamp = 0.8f, jointFriction = 0.6f, jointStiffness = 1.0f;
     float totalMass = 80.0f, limitScale = 1.0f, radiusScale = 1.0f, maxLinVel = 60.0f, strength = 1.0f;
     float stepHz = 60.0f; int maxSubsteps = 3; bool linearCast = true;
+    bool  vehSubstep = true; int vehMaxSub = 4; float vehStepTravel = 0.14f, vehSpeedCap = 1.05f;   // v2.8: fast vehicle near a ragdoll -> finer steps + the bodies never outrun the car
+    bool  euEnabled = true, euTone = true; float euReactSeconds = 1.6f, euHitStrength = 1.0f, euVehicleBrace = 1.0f, euWallBrace = 1.0f;   // v2.8 [Euphoria]
+    bool  hitSystem = true, bulletBlood = true, meleeHits = true; float headshotMul = 3.0f, meleeImpulse = 1.0f, meleeMinSpeed = 5.0f, meleeFistDamage = 6.0f, meleeKickDamage = 8.0f, meleeWeaponDamage = 18.0f;   // v2.8 hit system
+    bool  smoothRender = true; float anchorSlowTau = 0.04f, anchorFastTau = 0.35f, anchorSpeedLo = 2.0f, anchorSpeedHi = 8.0f;   // v2.8: interpolated render pose + smoothed entity anchor (camera jitter)
     bool  active = true; float activeSeconds = 0.8f, activeStrength = 0.5f;      // stagger / balance assist at the start
 
     bool  ignoreAiMotion = true;          // do not mistake the ped's own AI / animation movement for a script velocity
@@ -217,8 +240,6 @@ struct Cfg {
     // [Recovery]
     float maxRelVel = 14.0f, maxAnchorGap = 0.05f;   // a limb may not move faster than this relative to its parent; joint separation that is pulled back at once
     bool  gameSweep = true;                // after every physics step each body is swept against the GAME's own collision (buildings, vehicles, objects, ground)
-    bool  faceHold = true; float faceHoldTail = 1.5f;   // keep the jaw / brow bones on their pre-ragdoll pose during the get-up and this long after
-    bool  hierBlend = true;               // get-up cross-fade per joint (parent-relative) instead of per node in world space
     // [CJ] specialised upper-arm profile (model index 0)
     // [Compat]
     bool  ragdollTargetable = false;       // keep a ragdolling ped's game collision ON (physics forces disabled) so line-of-sight natives (06BD / 86BD actor 1) and weapons still see it
@@ -236,6 +257,7 @@ struct Cfg {
     int   arMaxActive = 4;
     float arStunSpeed = 6.0f, arStunSeconds = 0.7f;     // an impact faster than this switches the controllers off, they come back over StunSeconds
     bool  wristFlex = true; float wristMax = 35.0f * 0.0174532925f;     // visual wrist secondary motion (radians)
+    bool  armKeepOut = true;                           // v2.8: [Arms] KeepOut - the soft arm-vs-torso column
     float armSpinLimit = 8.0f;                          // rad/s an arm may spin about its own axis relative to the chest
     float limbInertia = 3.0f;                           // inertia multiplier of the arms (light limbs made the solver jitter / spin)
     // [Balance]
@@ -248,7 +270,6 @@ struct Cfg {
     float kneeMaxFlex = 2.4f, kneeHyper = 0.08f, elbowMaxFlex = 2.35f, elbowHyper = 0.08f, hipBack = 0.45f, shoulderBack = 0.65f;
     bool  limitGovernor = true; float limitTol = 3.0f * 0.0174532925f;
     // [FaceRecovery]
-    float faceDriftRot = 30.0f * 0.0174532925f, faceDriftPos = 0.03f, faceRelease = 0.35f;
     // [DebugJoints]
     bool  dbgJoints = true; float dbgJointRot = 15.0f * 0.0174532925f;
 };
@@ -340,6 +361,30 @@ static void LoadConfig() {
     c.strength = F("Physics", "Strength", c.strength);
     c.stepHz = F("Physics", "StepHz", c.stepHz);
     c.maxSubsteps = (int)L("Physics", "MaxSubstepsPerFrame", c.maxSubsteps);
+    c.vehSubstep = B("Physics", "VehicleSubstepping", true);
+    c.vehMaxSub = (int)L("Physics", "VehicleMaxSubdivision", c.vehMaxSub);
+    c.vehStepTravel = F("Physics", "VehicleMaxStepTravel", c.vehStepTravel);
+    c.vehSpeedCap = F("Physics", "VehicleSpeedCap", c.vehSpeedCap);
+    c.euEnabled = B("Euphoria", "Enabled", true);
+    c.euTone = B("Euphoria", "MuscleToneFromHealth", true);
+    c.euReactSeconds = F("Euphoria", "ReactionSeconds", c.euReactSeconds);
+    c.euHitStrength = F("Euphoria", "HitReactionStrength", c.euHitStrength);
+    c.euVehicleBrace = F("Euphoria", "VehicleBraceStrength", c.euVehicleBrace);
+    c.euWallBrace = F("Euphoria", "WallBraceStrength", c.euWallBrace);
+    c.hitSystem = B("Weapons", "HitSystem", true);
+    c.bulletBlood = B("Weapons", "BloodOnHits", true);
+    c.headshotMul = F("Weapons", "HeadshotDamageMultiplier", c.headshotMul);
+    c.meleeHits = B("Melee", "Enabled", true);
+    c.meleeImpulse = F("Melee", "Impulse", c.meleeImpulse);
+    c.meleeMinSpeed = F("Melee", "MinLimbSpeed", c.meleeMinSpeed);
+    c.meleeFistDamage = F("Melee", "FistDamage", c.meleeFistDamage);
+    c.meleeKickDamage = F("Melee", "KickDamage", c.meleeKickDamage);
+    c.meleeWeaponDamage = F("Melee", "WeaponDamage", c.meleeWeaponDamage);
+    c.smoothRender = B("Camera", "SmoothRender", true);
+    c.anchorSlowTau = F("Camera", "AnchorSlowSeconds", c.anchorSlowTau);
+    c.anchorFastTau = F("Camera", "AnchorFastSeconds", c.anchorFastTau);
+    c.anchorSpeedLo = F("Camera", "AnchorSpeedLow", c.anchorSpeedLo);
+    c.anchorSpeedHi = F("Camera", "AnchorSpeedHigh", c.anchorSpeedHi);
     c.linearCast = B("Physics", "FastMotionProtection", true);
     c.active = B("Physics", "StaggerAssist", true);
     c.activeSeconds = F("Physics", "StaggerSeconds", c.activeSeconds);
@@ -403,12 +448,9 @@ static void LoadConfig() {
     c.keepStanding = B("Compat", "KeepPlayerStanding", true);
     c.liftPlayerOrigin = B("Compat", "LiftPlayerOrigin", true);
     c.aimOriginHeight = F("Compat", "AimOriginHeight", c.aimOriginHeight);
-    c.hierBlend = B("Recovery", "GetUpBlendPerJoint", true);
     c.gameSweep = B("Collision", "GameCollisionSweep", true);
     c.maxRelVel = F("Physics", "MaxLimbRelativeSpeed", c.maxRelVel);
     c.maxAnchorGap = F("Physics", "MaxJointGap", c.maxAnchorGap);
-    c.faceHold = B("Recovery", "HoldFaceBones", true);
-    c.faceHoldTail = F("Recovery", "HoldFaceSecondsAfterGetUp", c.faceHoldTail);
     c.cjProfile = B("CJ", "Enabled", true);
     c.cjArmTwist = F("CJ", "UpperArmTwist", c.cjArmTwist);
     c.cjArmCone = F("CJ", "UpperArmConeScale", c.cjArmCone);
@@ -443,6 +485,7 @@ static void LoadConfig() {
     c.wristMax = FDeg("ActiveRagdoll", "WristMaxDegrees", c.wristMax);
     c.armSpinLimit = F("ActiveRagdoll", "ArmSpinLimit", c.armSpinLimit);
     c.limbInertia = F("ActiveRagdoll", "LimbInertiaScale", c.limbInertia);
+    c.armKeepOut = B("Arms", "KeepOut", true);
     c.balEnabled = B("Balance", "Enabled", true);
     c.balSupport = F("Balance", "Support", c.balSupport);
     c.balMaxLean = FDeg("Balance", "MaxLeanDegrees", c.balMaxLean);
@@ -469,9 +512,6 @@ static void LoadConfig() {
     c.shoulderBack = FDeg("JointLimits", "ShoulderBackDegrees", c.shoulderBack);
     c.limitGovernor = B("JointLimits", "Governor", true);
     c.limitTol = FDeg("JointLimits", "GovernorToleranceDegrees", c.limitTol);
-    c.faceDriftRot = FDeg("FaceRecovery", "DriftLimitDegrees", c.faceDriftRot);
-    c.faceDriftPos = F("FaceRecovery", "DriftLimitMeters", c.faceDriftPos);
-    c.faceRelease = F("FaceRecovery", "ReleaseSeconds", c.faceRelease);
     c.dbgJoints = B("DebugJoints", "LogViolations", true);
     c.dbgJointRot = FDeg("DebugJoints", "ViolationDegrees", c.dbgJointRot);
     c.skinMargin = std::clamp(c.skinMargin, 0.0f, 0.05f);
@@ -509,14 +549,14 @@ static void LoadConfig() {
     c.hipBack = std::clamp(c.hipBack, 0.05f, 1.2f);
     c.shoulderBack = std::clamp(c.shoulderBack, 0.05f, 1.5f);
     c.limitTol = std::clamp(c.limitTol, 0.0f, 0.5f);
-    c.faceDriftRot = std::clamp(c.faceDriftRot, 0.0f, 3.1f);
-    c.faceDriftPos = std::clamp(c.faceDriftPos, 0.0f, 0.5f);
-    c.faceRelease = std::clamp(c.faceRelease, 0.0f, 3.0f);
     c.dbgJointRot = std::clamp(c.dbgJointRot, 0.05f, 3.0f);
     c.gridN = std::clamp(c.gridN, 4, 30);
     if (c.gridSpacing < 0.3f) c.gridSpacing = 0.3f;
     if (c.stepHz < 20.0f) c.stepHz = 20.0f;
     if (c.maxSubsteps < 1) c.maxSubsteps = 1;
+    c.vehMaxSub = std::clamp(c.vehMaxSub, 1, 8); c.vehStepTravel = std::clamp(c.vehStepTravel, 0.03f, 0.5f); c.vehSpeedCap = std::clamp(c.vehSpeedCap, 0.8f, 3.0f);
+    c.anchorSlowTau = std::clamp(c.anchorSlowTau, 0.005f, 0.5f); c.anchorFastTau = std::clamp(c.anchorFastTau, c.anchorSlowTau, 1.5f);
+    if (c.anchorSpeedHi < c.anchorSpeedLo + 0.5f) c.anchorSpeedHi = c.anchorSpeedLo + 0.5f;
     c.wallRays = std::clamp(c.wallRays, 0, 16);
     if (c.totalMass < 20.0f) c.totalMass = 20.0f;
     if (c.jointStiffness < 0.0f) c.jointStiffness = 0.0f;
@@ -585,10 +625,16 @@ template <class P> static void SetPedVisible(P* p, bool visible) {
     if constexpr (requires { p->bIsVisible = visible; }) p->bIsVisible = visible;
     else if constexpr (requires { p->m_bIsVisible = visible; }) p->m_bIsVisible = visible;
 }
+// The game rebuilds the ped's matrix heading from m_fHeadingCurrent every frame (the Plugin SDK's names; v2.7 only knew m_fRotationCur / m_fRotationReq,
+// found neither, and so did nothing): a heading that was only set on the matrix was turned back to the old one - during a get-up the ped spun
+// away from the pose the animation was matched to.
 template <class P> static void FaceHeading(P* p, float h) {
+    if constexpr (requires { p->m_fHeadingCurrent; }) p->m_fHeadingCurrent = h;
+    if constexpr (requires { p->m_fHeadingGoal; }) p->m_fHeadingGoal = h;
     if constexpr (requires { p->m_fRotationCur; }) p->m_fRotationCur = h;
     if constexpr (requires { p->m_fRotationReq; }) p->m_fRotationReq = h;
 }
+template <class P> static constexpr bool HeadingFieldsFound() { return requires(P* p) { p->m_fHeadingCurrent; } || requires(P* p) { p->m_fRotationCur; }; }
 template <class P> static bool InVehicle(P* p) {
     if constexpr (requires { p->m_nPedFlags.bInVehicle; })      return p->m_nPedFlags.bInVehicle;
     else if constexpr (requires { p->m_PedFlags.bInVehicle; })  return p->m_PedFlags.bInVehicle;
@@ -652,7 +698,14 @@ template <class P> static bool PedSay(P* p, int phrase) {
     if constexpr (requires { p->Say((unsigned short)1); }) { p->Say((unsigned short)phrase); return true; }
     else return false;
 }
-template <class P> static int PedActiveSlot(P* p) { if constexpr (requires { (int)p->m_nActiveWeaponSlot; }) return (int)p->m_nActiveWeaponSlot; else return -1; }
+// the Plugin SDK calls it m_nSelectedWepSlot; v2.7 only looked for m_nActiveWeaponSlot, found nothing and so never knew the weapon slot
+// (no shot was ever detected, the melee block never ran)
+template <class P> static constexpr bool kHasWepSlot = requires(P* p) { (int)p->m_nSelectedWepSlot; } || requires(P* p) { (int)p->m_nActiveWeaponSlot; };
+template <class P> static int PedActiveSlot(P* p) {
+    if constexpr (requires { (int)p->m_nSelectedWepSlot; }) return (int)p->m_nSelectedWepSlot;
+    else if constexpr (requires { (int)p->m_nActiveWeaponSlot; }) return (int)p->m_nActiveWeaponSlot;
+    else return -1;
+}
 template <class P> static CEntity* PedLastDamager(P* p) { if constexpr (requires { (CEntity*)p->m_pLastEntityDamage; }) return (CEntity*)p->m_pLastEntityDamage; else return nullptr; }
 
 // Is this ped immune? 02AB (BP FP EP CP MP) and 02A9 (immune to non-player) are read straight from the ped, so every ped - and CJ - has
@@ -1224,7 +1277,6 @@ public:
 // ---- contact events: every NEW contact of a ragdoll body with a proxy (ped / vehicle), another ragdoll or the map is queued and handled
 // right after the physics step (HandleImpacts). Body user data: 0 = map (ground / walls), else pointer | kind (1 ped, 2 vehicle, 3 ragdoll body).
 struct Rag;
-struct FacePin;
 struct ImpactEvent { Rag* rag; jp::BodyID id; int kind; void* other; float speed; jp::Vec3 normal, point; };
 static std::vector<ImpactEvent> g_impacts;
 class RagContactListener final : public jp::ContactListener {
@@ -1269,6 +1321,7 @@ static jp::JobSystemThreadPool* g_jobs = nullptr;
 static jp::PhysicsSystem* g_phys = nullptr;
 static bool g_failed = false;
 static float g_accum = 0.0f;
+static float g_stepH = 1.0f / 60.0f;                            // length of the physics step that was used this frame (render interpolation)
 static float g_frameDt = 0.016f;                                          // seconds of the current frame (set in Process)
 
 // Can this velocity (m/s) come from a ped moving under its own AI / animation (walking, running, sprinting)? Such movement is
@@ -1374,7 +1427,15 @@ struct Rag {
     float getupT = 0.0f, getupMax = 4.0f, getupHeading = 0.0f;
     int animRestarts = 0;
     bool forceEnd = false;
+    float deadNoStateT = 0.0f; bool killSent = false, deathLogged = false;      // v2.8 death pipeline
     jp::Mat44 curT[P_COUNT]; bool hasPose = false;
+    jp::Mat44 prevT[P_COUNT], drawT[P_COUNT]; bool hasPrev = false;          // v2.8: pose one physics step ago / the interpolated pose that is drawn
+    jp::Vec3 relLP = jp::Vec3::sZero(); bool relInit = false;                // v2.8: low-passed (pelvis - centre of mass) offset for the entity anchor
+    int euHitPart = -1; jp::Vec3 euHitLocal = jp::Vec3::sZero(), euHitDir = jp::Vec3::sZero(); float euHitAge = 99.0f, euHitSev = 0.0f;   // v2.8 reactions: the last hit (part, point in that part's frame, direction, severity)
+    float euCarT = 99.0f; jp::Vec3 euCarDir = jp::Vec3::sZero();                                                                           // v2.8: time to contact with an approaching vehicle / direction towards it
+    float armDw[2] = {0, 0}; jp::Vec3 armWprev[2];                           // v2.8: arm angular-velocity history (jerk measurement / soft governor)
+    float nearVehSpeed = 0.0f;                                               // v2.8: speed of the fastest vehicle close to this ragdoll (0 = none): finer steps
+    float capVehSpeed = 0.0f, vehContactT = 0.0f;                            // v2.8: speed of the vehicle that is TOUCHING it (+ hold time): the bodies may not outrun it
     // bone-id / hierarchy data (hierarchical get-up blend, face bones) and per-ped profile
     std::vector<int> nodeId, nodeParent;
     bool hierOk = false;                      // parent indices verified against the known limb chains
@@ -1390,7 +1451,8 @@ struct Rag {
     // ped had when the ragdoll started. (v2.6 stored them relative to node 4, the upper torso, and rebuilt them from that node: neck, head and jaw were all
     // frozen as one block relative to the chest - the head could not follow the get-up and the jaw / brows were frozen on whatever expression the ped had.)
     int headIdx = -1, faceIdx[4] = { -1, -1, -1, -1 }, faceParent[4] = { -1, -1, -1, -1 }; jp::Mat44 faceLocal[4];
-    struct FacePin* pin = nullptr;                                            // the face limiter that runs during the get-up (moved to g_facePins when the ragdoll ends)
+    int partRoot[P_COUNT];                                                      // v2.8: the node that roots each body part's rigid group of bones (get-up blend)
+    bool partRootsOk = false;
     unsigned savedPhys = 0; bool physTouched = false;                         // game physics flags changed while the ped stays targetable
     DWORD dbgCd = 0; int govFixes = 0;                                          // joint governor: log rate limit / corrections made
     jp::Vec3 anatRight = jp::Vec3(1, 0, 0);                                    // the body's own right-hand direction (front x up), fixed at the start
@@ -1403,8 +1465,6 @@ struct Rag {
     // wrist secondary motion: the hand hangs off the forearm like a damped pendulum (visual only: there is no hand body); state is in the forearm's own frame
     jp::Vec3 wristAng[2], wristVel[2], prevFarmW[2]; bool wristInit = false;
 };
-struct FacePin { CPed* ped; void* clump; bool objSpace; int idx[4]; int par[4]; jp::Mat44 local[4]; std::vector<int> parent; DWORD until; int logs; };
-static std::vector<FacePin> g_facePins;
 static void ActHit(Rag& r, float severity01, float rearm);       // active ragdoll (defined with the controllers)
 static std::vector<Rag*> g_rags;
 
@@ -1560,7 +1620,6 @@ static void ReleasePhysics(Rag* r) {
 }
 static void DestroyRag(Rag* r) {
     ReleasePhysics(r);
-    delete r->pin; r->pin = nullptr;
     delete r;
 }
 
@@ -1639,7 +1698,7 @@ static void ApplyAirDrag(Rag& r) {
 // arm that is inside it is pushed out (a velocity correction, like a contact) while the chest gets a small share of the reaction.
 // The arm sits OUTSIDE the column when it hangs at the side, so there is no force at rest and nothing fights the shoulder joint.
 static void ApplyArmTorso(Rag& r, float h) {
-    if (r.phase != 0) return;
+    if (r.phase != 0 || !cfg.armKeepOut) return;
     jp::BodyInterface& bi = g_phys->GetBodyInterface();
     jp::Mat44 T[P_COUNT];
     static const int kUse[6] = { P_PELVIS, P_CHEST, P_UARM_L, P_FARM_L, P_UARM_R, P_FARM_R };
@@ -1816,6 +1875,55 @@ static void GameCollisionSweep(Rag& r) {
     r.sweepValid = true;
     if (fixes > 0) Logv("game collision sweep: %d bodies put back in front of a surface", fixes);
 }
+// ===================== v2.8: death pipeline =====================
+// The game decides that a ped is dead from the ped STATE (PEDSTATE_DIE 54 / PEDSTATE_DEAD 55), which the die task sets - never from the health
+// value. CGameLogic raises WASTED (death camera, fade, hospital respawn) only when the player's ped state is DEAD. v2.7 wrote m_fHealth = 0 itself
+// (collision damage, shot reactions): the ped then sat at health 0 in its normal state - no die task, no WASTED, a camera still following a
+// "living" corpse. The game's own SET_CHAR_HEALTH 0 (opcode 0223) sets the health AND queues a CTaskComplexDie; that is repeated here.
+template <class P> static int PedStateOf(P* p) {
+    if constexpr (requires { (int)p->m_ePedState; }) return (int)p->m_ePedState;
+    else if constexpr (requires { (int)p->m_nPedState; }) return (int)p->m_nPedState;
+    else return -1;
+}
+static bool PedInDeathState(CPed* p) { int st = p ? PedStateOf(p) : -1; return st == 54 || st == 55 || st == 56; }   // DIE, DEAD, DIE_BY_STEALTH
+template <class P> static bool GameKillImpl(P* p) {
+#if RD_HAS_DIE
+    if constexpr (requires { p->m_pIntelligence->m_TaskMgr.SetTask((CTask*)nullptr, 3, false); }) {
+        if (!p->m_pIntelligence) return false;
+        // ANIM_GROUP_DEFAULT (0), ANIM_ID_KO_SHOT_FRONT_0 (15): the animation the script command uses; task slot 3 = TASK_PRIMARY_PRIMARY
+        CTaskComplexDie* t = new CTaskComplexDie((eWeaponType)0, 0, 15, 4.0f, 0.0f, false, false, 0, false);
+        if (!t) return false;
+        p->m_pIntelligence->m_TaskMgr.SetTask(t, 3, false);
+        return true;
+    }
+#endif
+    (void)p; return false;
+}
+template <class P> static constexpr bool GameKillAvailable() {
+#if RD_HAS_DIE
+    return requires(P* p) { p->m_pIntelligence->m_TaskMgr.SetTask((CTask*)nullptr, 3, false); };
+#else
+    return false;
+#endif
+}
+template <class P> static constexpr bool PedStateReadable() { return requires(P* p) { (int)p->m_ePedState; } || requires(P* p) { (int)p->m_nPedState; }; }
+// kill a ped the way the game does; false when this SDK cannot queue the die task
+static bool KillPedLikeGame(CPed* p) {
+    if (!p) return false;
+    p->m_fHealth = 0.0f;
+    if (PedInDeathState(p)) return true;
+    return GameKillImpl(p);
+}
+// damage the mod itself deals (collision damage, shot reactions). Lethal damage goes through the game's die task; where that is impossible the
+// ped is left at 1 HP instead of at 0 HP in a normal state (which the game never recognises as dead).
+static bool DamagePed(CPed* p, float dmg) {
+    float nh = p->m_fHealth - dmg;
+    if (nh > 0.0f) { p->m_fHealth = nh; return false; }
+    if (KillPedLikeGame(p)) return true;
+    p->m_fHealth = std::min(p->m_fHealth, 1.0f);
+    return false;
+}
+
 static void GroundRescue(Rag& r) {
     if (r.gN <= 0) return;
     jp::BodyInterface& bi = g_phys->GetBodyInterface();
@@ -1839,6 +1947,7 @@ static void GroundRescue(Rag& r) {
         jp::Vec3 v = bi.GetLinearVelocity(r.body[p]);
         if (v.GetZ() < 0.0f) { v.SetZ(0.0f); bi.SetLinearVelocity(r.body[p], v); }
     }
+    r.hasPrev = false;                                                   // the whole ragdoll moved: no interpolation across the jump
     Logv("ragdoll was %.2f m under the ground - lifted", lift);
 }
 
@@ -1847,7 +1956,7 @@ static bool WriteBones(Rag& r) {
     RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
     if (!clump || r.W0.empty()) return false;
     jp::Mat44 delta[P_COUNT];
-    for (int p = 0; p < P_COUNT; p++) delta[p] = r.curT[p] * r.T0inv[p];
+    for (int p = 0; p < P_COUNT; p++) delta[p] = r.drawT[p] * r.T0inv[p];
     jp::Mat44 pedInv = jp::Mat44::sIdentity();
     if (r.objectSpace) {
         jp::Mat44 pm;
@@ -1864,8 +1973,8 @@ static bool WriteBones(Rag& r) {
     for (int p = 1; p < P_COUNT; p++) {
         int par = kParts[p].parent;
         jp::Vec3 j0 = r.segA[p];                                              // the joint, in the pose the ragdoll started in
-        jp::Vec3 onParent = xf(r.curT[par], xf(r.T0inv[par], j0)) + shift[par];
-        jp::Vec3 onChild = xf(r.curT[p], xf(r.T0inv[p], j0));
+        jp::Vec3 onParent = xf(r.drawT[par], xf(r.T0inv[par], j0)) + shift[par];
+        jp::Vec3 onChild = xf(r.drawT[p], xf(r.T0inv[p], j0));
         jp::Vec3 gap = onParent - onChild;
         shift[p] = (Finite(gap) && gap.Length() < 0.6f) ? gap : shift[par];
     }
@@ -1879,7 +1988,7 @@ static bool WriteBones(Rag& r) {
             for (size_t k = 0; k < r.nodeId.size(); k++) if (r.nodeId[k] == wid) { wi = (int)k; break; }
             if (wi < 0) continue;
             jp::Vec3 pivot = (delta[fa] * r.W0[wi]).GetTranslation() + shift[fa];
-            jp::Vec3 axisW = r.curT[fa].GetQuaternion() * (r.wristAng[s] / ang);              // the wrist rotation, from the forearm's frame to the world
+            jp::Vec3 axisW = r.drawT[fa].GetQuaternion() * (r.wristAng[s] / ang);              // the wrist rotation, from the forearm's frame to the world
             wristM[s] = jp::Mat44::sTranslation(pivot) * jp::Mat44::sRotation(jp::Quat::sRotation(axisW, ang)) * jp::Mat44::sTranslation(-pivot);
             wristOn[s] = true;
         }
@@ -2304,7 +2413,7 @@ static Rag* StartRagdoll(CPed* ped, float duration, const CVector& velMpsIn) {
             auto idxOf = [&](int id) { for (size_t k = 0; k < ids.size(); k++) if (ids[k] == id) return (int)k; return -1; };
             par.assign(ids.size(), -1);
             for (size_t k = 0; k < ids.size(); k++) par[k] = ids[k] == 0 ? -1 : idxOf(ParentIdOf(ids[k]));
-            r->hierOk = cfg.hierBlend;
+            r->hierOk = true;
             r->nodeId = ids; r->nodeParent = par;
             r->headIdx = idxOf(4); r->faceIdx[0] = idxOf(5); r->faceIdx[1] = idxOf(6); r->faceIdx[2] = idxOf(7); r->faceIdx[3] = idxOf(8);
             if (r->headIdx >= 0 && r->W0.size() == ids.size())
@@ -2449,10 +2558,6 @@ static bool BeginGetUp(Rag& r) {
     r.animName = anim ? (faceUp ? "getup" : "getup_front") : nullptr;
     r.getupT = 0.0f; r.getupMax = 4.0f; r.animRestarts = 0;
     r.getupHeading = heading;
-    if (cfg.faceHold && r.headIdx >= 0 && !r.pin) {                                  // the face limiter for the get-up (see FacePin)
-        r.pin = new FacePin{ r.ped, r.clump, r.objectSpace, { r.faceIdx[0], r.faceIdx[1], r.faceIdx[2], r.faceIdx[3] }, { r.faceParent[0], r.faceParent[1], r.faceParent[2], r.faceParent[3] },
-                             { r.faceLocal[0], r.faceLocal[1], r.faceLocal[2], r.faceLocal[3] }, r.nodeParent, 0, 0 };
-    }
     r.phase = 1;
     r.blendT = 0.0f;
     Log("get-up: %s, %s, heading %.2f rad, animation %s", faceUp ? "face-up" : "face-down", lying ? "lying" : "sitting/upright", heading, anim ? "started" : "not available (cross-fade only)");
@@ -2460,120 +2565,53 @@ static bool BeginGetUp(Rag& r) {
 }
 
 // ---- during the get-up: cross-fade from the frozen ragdoll pose to whatever GTA's animation is playing ----
+// ---- v2.8 RECOVERY: the cross-fade from the frozen ragdoll pose to GTA's get-up animation ----
+// The v2.7 blend worked on a node tree whose parents came from a tag table the mod itself marks as "not verified", and a "face limiter" on top
+// compared the jaw / brow bones against their pre-ragdoll pose. Both fail the same way: a prone get-up legitimately pitches the head 100+ degrees
+// away from the standing pose, the limiter (60 deg) clamped that CORRECT animation, and measured against a wrong parent the jaw bones appeared to
+// drift 13 cm - so the "fix" is what detached the jaw. Both are gone.
+// The blend now uses the structure the ragdoll itself is built on and that is known to be right: the 13 body parts. Every bone belongs to exactly
+// one part (Rag::ctrl) and a part's bones are a rigid group (head + jaw + brows + neck, forearm + hand + fingers ...). The group's root bone is
+// cross-faded relative to the parent PART's root, and every other bone of the group is cross-faded relative to ITS group root. So the groups
+// join up at the joints at every moment, and a bone can never leave its group: the jaw is always exactly where the head and the facial animation
+// put it, whatever the bone ids say. Nothing is ever clamped or pinned; at the end of the blend the pose IS the animation.
 static jp::Mat44 BlendMat(const jp::Mat44& a, const jp::Mat44& b, float s) {
     jp::Quat qa = OrthoQuat(a), qb = OrthoQuat(b);
     if (qa.Dot(qb) < 0.0f) qb = -qb;
     jp::Quat q = qa.SLERP(qb, s);
     return jp::Mat44::sRotationTranslation(q.Normalized(), a.GetTranslation() * (1.0f - s) + b.GetTranslation() * s);
 }
-// Hierarchical: every node is blended RELATIVE TO ITS PARENT and then placed on the already blended parent. Blending each node's world
-// transform on its own (the old way) lerps positions along straight lines while the rotations slerp, so bones that must stay rigidly
-// attached to each other (head + jaw / brow bones, hand + fingers, elbow + forearm) drifted apart and the skin stretched - the deformed
-// mouth during the get-up. The face bones (HEAD1 / HEAD2) also keep their own ANIMATED pose relative to the head instead of the
-// frozen ragdoll pose, so the jaw / mouth is exactly what the facial animation says all the time.
-static void BlendHier(const Rag& r, const std::vector<jp::Mat44>& wr, const std::vector<jp::Mat44>& wa, float s, std::vector<jp::Mat44>& wb) {
-    size_t n = wr.size();
+static void ComputePartRoots(Rag& r) {
+    r.partRootsOk = false;
+    for (int p = 0; p < P_COUNT; p++) r.partRoot[p] = -1;
+    if (r.ctrl.size() != r.W0.size() || r.W0.empty()) return;
+    for (int p = 0; p < P_COUNT; p++) {
+        float best = 1e9f; int bk = -1;
+        for (size_t k = 0; k < r.ctrl.size(); k++) {
+            if (r.ctrl[k] != p) continue;
+            float d = (r.W0[k].GetTranslation() - r.segA[p]).Length();       // the bone at the part's joint end is its root
+            if (d < best) { best = d; bk = (int)k; }
+        }
+        r.partRoot[p] = bk;
+    }
+    r.partRootsOk = true;
+}
+static void BlendGroups(const Rag& r, const std::vector<jp::Mat44>& wr, const std::vector<jp::Mat44>& wa, float s, std::vector<jp::Mat44>& wb) {
+    const size_t n = wr.size();
     wb.assign(n, jp::Mat44::sIdentity());
-    std::vector<char> done(n, 0);
-    std::vector<size_t> stack;
-    for (size_t k0 = 0; k0 < n; k0++) {
-        stack.clear(); stack.push_back(k0);
-        while (!stack.empty()) {                                   // iterative: evaluate the parent chain first
-            size_t k = stack.back();
-            if (done[k]) { stack.pop_back(); continue; }
-            int p = r.nodeParent[k];
-            if (p >= 0 && (size_t)p < n && !done[p] && stack.size() < 64) { stack.push_back((size_t)p); continue; }
-            if (p < 0 || (size_t)p >= n || !done[p]) wb[k] = BlendMat(wr[k], wa[k], s);
-            else {
-                jp::Mat44 lr = wr[p].Inversed() * wr[k], la = wa[p].Inversed() * wa[k];
-                jp::Mat44 lb = IsFaceNodeId(r.nodeId[k]) ? la : BlendMat(lr, la, s);
-                wb[k] = wb[p] * lb;
-            }
-            done[k] = 1; stack.pop_back();
-        }
+    jp::Mat44 Tb[P_COUNT];
+    for (int p = 0; p < P_COUNT; p++) {
+        const int rk = r.partRoot[p], q = kParts[p].parent;
+        if (rk < 0 || (size_t)rk >= n) { Tb[p] = q >= 0 ? Tb[q] : jp::Mat44::sIdentity(); continue; }
+        const int qk = q >= 0 ? r.partRoot[q] : -1;
+        if (qk < 0 || (size_t)qk >= n) Tb[p] = BlendMat(wr[rk], wa[rk], s);
+        else Tb[p] = Tb[q] * BlendMat(wr[qk].Inversed() * wr[rk], wa[qk].Inversed() * wa[rk], s);
     }
-}
-// ---- face bones (v2.7). The facial animation (talk / blink / expression) moves the jaw and brow bones (nodes 6 / 7 / 8) a little relative to their
-// PARENT. Anything that moves one of them far from the pose the ped had before the ragdoll - stacked facial animations whose rotations add up, a
-// blend that left a bone in the wrong space - shows up as a stretched, rotated or frozen mouth. During the get-up (and for HoldFaceSecondsAfterGetUp
-// afterwards) each of these bones is therefore compared with its pre-ragdoll pose RELATIVE TO ITS OWN PARENT (the neck for node 8, node 8 for nodes 6 / 7):
-// the animation is left completely alone while it stays within [FaceRecovery] DriftLimitDegrees / DriftLimitMeters, and is only clamped back to that
-// range when it drifts further. The limiter fades out over [FaceRecovery] ReleaseSeconds at the end (no pop), and bones below a corrected one keep their
-// animated pose relative to it (nothing is torn off). DriftLimit = 0 reproduces the old hard pin. ----
-static jp::Mat44 LimitLocal(const jp::Mat44& anim, const jp::Mat44& ref, float rotTol, float posTol, float w, float& dRot, float& dPos) {
-    jp::Quat qa = OrthoQuat(anim), qr = OrthoQuat(ref);
-    if (qa.Dot(qr) < 0.0f) qa = -qa;
-    jp::Vec3 ta = anim.GetTranslation(), tr = ref.GetTranslation();
-    dRot = 2.0f * std::acos(std::min(1.0f, std::max(0.0f, qa.Dot(qr))));
-    dPos = (ta - tr).Length();
-    jp::Quat ql = qa; jp::Vec3 tl = ta;
-    if (dRot > rotTol) ql = qr.SLERP(qa, rotTol / dRot);
-    if (dPos > posTol) tl = tr + (ta - tr) * (posTol / dPos);
-    jp::Quat qf = qa.SLERP(ql, w);
-    return jp::Mat44::sRotationTranslation(qf.Normalized(), ta + (tl - ta) * w);
-}
-// w: 1 = full limiter, 0 = the animation untouched
-static void ApplyFacePin(FacePin& fp, float w) {
-    RpClump* clump = (RpClump*)PedClumpPtr(fp.ped);
-    if (!clump || clump != (RpClump*)fp.clump || w <= 0.0f) return;
-    std::vector<jp::Mat44> cur;
-    if (!ReadSkeleton(clump, cur)) return;
-    size_t n = cur.size();
-    if (fp.parent.size() != n) return;
-    jp::Mat44 pm = jp::Mat44::sIdentity(), pmInv = jp::Mat44::sIdentity();
-    if (fp.objSpace) { if (!PedMatrix(fp.ped, pm)) return; pmInv = pm.Inversed(); }
-    std::vector<jp::Mat44> W(n), N(n);
-    for (size_t k = 0; k < n; k++) W[k] = fp.objSpace ? pm * cur[k] : cur[k];
-    N = W;
-    std::vector<char> touched(n, 0);
-    static const int kOrder[3] = { 3, 1, 2 };                                  // node 8 first (its parent is the neck), then 6 and 7 (children of 8)
-    bool changed = false;
-    for (int oi = 0; oi < 3; oi++) {
-        int q = kOrder[oi], k = fp.idx[q], pr = fp.par[q];
-        if (k < 0 || pr < 0 || (size_t)k >= n || (size_t)pr >= n) continue;
-        float rotTol = q == 3 ? std::min(3.0f, cfg.faceDriftRot * 2.0f) : cfg.faceDriftRot;       // the head bone itself is allowed a wider range than the jaw / brows
-        float posTol = q == 3 ? cfg.faceDriftPos * 2.0f : cfg.faceDriftPos;
-        float dRot = 0.0f, dPos = 0.0f;
-        jp::Mat44 animLocal = W[pr].Inversed() * W[k];
-        jp::Mat44 lim = LimitLocal(animLocal, fp.local[q], rotTol, posTol, w, dRot, dPos);
-        bool clamped = dRot > rotTol + 1e-4f || dPos > posTol + 1e-5f;
-        if (fp.logs < 8) Logv("face check: node %d drift %.3f m, %.1f deg from its pre-ragdoll pose (relative to its parent node, limit %.2f m / %.0f deg): %s", 5 + q, dPos, dRot * 57.2958f, posTol, rotTol * 57.2958f,
-                              clamped ? "clamped" : "animation kept");
-        if (!clamped) continue;                                                      // within tolerance: the facial animation is not touched at all
-        N[k] = N[pr] * lim;
-        touched[k] = 1; changed = true;
-    }
-    if (fp.logs < 8) fp.logs++;
-    if (!changed) return;
-    // every other node below a corrected one keeps its animated pose relative to its (corrected) parent
     for (size_t k = 0; k < n; k++) {
-        if (touched[k]) continue;
-        size_t chain[16]; int cl = 0; int pk = (int)k;
-        while (pk >= 0 && cl < 16 && !touched[pk]) { chain[cl++] = (size_t)pk; pk = fp.parent[pk]; }
-        if (pk < 0 || cl >= 16) continue;
-        for (int i = cl - 1; i >= 0; i--) {
-            size_t c = chain[i]; int pr = fp.parent[c];
-            if (pr >= 0 && touched[pr]) { N[c] = N[pr] * (W[pr].Inversed() * W[c]); touched[c] = 1; }
-        }
+        const int p = r.ctrl[k], rk = (p >= 0 && p < P_COUNT) ? r.partRoot[p] : -1;
+        if (rk < 0 || (size_t)rk >= n) { wb[k] = BlendMat(wr[k], wa[k], s); continue; }
+        wb[k] = (size_t)rk == k ? Tb[p] : Tb[p] * BlendMat(wr[rk].Inversed() * wr[k], wa[rk].Inversed() * wa[k], s);
     }
-    for (size_t k = 0; k < n; k++) if (touched[k]) cur[k] = fp.objSpace ? pmInv * N[k] : N[k];
-    WriteSkeleton(clump, cur);
-}
-static void FacePinFor(CPed* ped) {
-    DWORD now = GetTickCount();
-    for (size_t i = 0; i < g_facePins.size();) {
-        FacePin& fp = g_facePins[i];
-        if ((int)(now - fp.until) > 0 || PedClumpPtr(fp.ped) != fp.clump) { g_facePins.erase(g_facePins.begin() + i); continue; }
-        if (fp.ped == ped) {
-            float left = (float)(int)(fp.until - now) * 0.001f;                    // seconds until the pin ends
-            float w = cfg.faceRelease > 0.0f ? std::min(1.0f, left / cfg.faceRelease) : 1.0f;      // fades out over the last ReleaseSeconds
-            ApplyFacePin(fp, w);
-        }
-        i++;
-    }
-}
-static void DropFacePins(CPed* ped) {                                              // ped == nullptr: all of them
-    for (size_t i = 0; i < g_facePins.size();) { if (!ped || g_facePins[i].ped == ped) g_facePins.erase(g_facePins.begin() + i); else i++; }
 }
 static void ApplyBlend(Rag& r) {
     RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
@@ -2587,7 +2625,8 @@ static void ApplyBlend(Rag& r) {
     float s = t * t * (3.0f - 2.0f * t);
     std::vector<jp::Mat44> wa(cur.size()), wb;
     for (size_t k = 0; k < cur.size(); k++) wa[k] = r.objectSpace ? pm * cur[k] : cur[k];     // animation pose, world space
-    if (r.hierOk && r.nodeParent.size() == cur.size() && r.nodeId.size() == cur.size()) BlendHier(r, r.lastWorld, wa, s, wb);
+    if (!r.partRootsOk) ComputePartRoots(r);
+    if (r.partRootsOk && r.ctrl.size() == cur.size()) BlendGroups(r, r.lastWorld, wa, s, wb);
     else {
         wb.resize(cur.size());
         for (size_t k = 0; k < cur.size(); k++) wb[k] = BlendMat(r.lastWorld[k], wa[k], s);
@@ -2638,13 +2677,6 @@ static void FinishRag(size_t index, bool recover) {
 #if RD_HAS_ANIMMGR
     if (r->ped && r->phase == 0) if (RpClump* cl = (RpClump*)PedClumpPtr(r->ped)) CullStackedAnims(cl, (RdAssoc*)nullptr);     // snap recovery / manual stop: no facial animation may stay stacked
 #endif
-    DropFacePins(r->ped);                                                           // one pin per ped
-    if (r->pin && cfg.faceHold && cfg.faceHoldTail > 0.0f && r->phase == 1 && r->ped && r->ped->m_fHealth > 0.0f) {
-        // the get-up is over, the face limiter keeps running for a moment more and then fades out (see FacePin)
-        r->pin->until = GetTickCount() + (DWORD)(cfg.faceHoldTail * 1000.0f);
-        g_facePins.push_back(*r->pin);
-    }
-    delete r->pin; r->pin = nullptr;
     DestroyRag(r);
     g_rags.erase(g_rags.begin() + index);
 }
@@ -2692,13 +2724,16 @@ static void SyncBefore(Rag& r) {
         }
     }
     if (dl > teleThr && (!cfg.ignoreAiMotion || dl > explained)) {
-        if (dl > 2.5f) {                                                 // a real teleport: move the whole ragdoll with the ped
+        if (dl > 2.5f && r.dead && r.ped == FindPlayerPed(-1)) {        // v2.8: the game moved the dead player (hospital respawn): release the corpse, do not carry it along
+            r.forceEnd = true; r.lastPos = p;
+            Log("death: the dead player was moved %.1f m by the game (respawn) - the corpse ragdoll is released", dl);
+        } else if (dl > 2.5f) {                                          // a real teleport: move the whole ragdoll with the ped
             for (int i = 0; i < P_COUNT; i++) {
                 jp::Vec3 c = bi.GetCenterOfMassPosition(r.body[i]);
                 jp::Quat q = bi.GetRotation(r.body[i]);
                 bi.SetPositionAndRotation(r.body[i], c + ToJ(d), q, jp::EActivation::Activate);
             }
-            r.needRebuild = true;
+            r.needRebuild = true; r.hasPrev = false; r.relInit = false;
             Log("script moved the ragdolling ped by %.2f m - ragdoll moved with it", dl);
         } else if (!consumed) {
             // A small jump every frame is a script flying / pushing the ped (the game integrates the velocity the script set into a
@@ -2815,6 +2850,111 @@ static void AddGoal(ActPlan& P, int part, const jp::Vec3& dir, float w) {       
 
 static void DriveJoints(Rag& r, const jp::Quat* q);
 static void ReleaseMotors(Rag& r);
+// ===================== v2.8: EUPHORIA-STYLE REACTIONS =====================
+// What was missing in v2.7 was not strength but INTENT: the controllers held posture and caught falls, but a body reacted the same way to a bullet in
+// the thigh, a punch to the face and a car. These behaviours are goals in the same planner (AddGoal -> joint motors), driven by WHAT happened and WHERE:
+//   * hit reaction: the hand nearer to the wound goes to it and the other follows, the torso doubles over the wound, a hit leg buckles while the
+//     other takes the weight, a hit arm is drawn in and held, the head turns to the source - all after a short neural delay, fading over ReactionSeconds
+//   * stiffening reflex: the hit limb holds its line for a moment (co-contraction) instead of flailing
+//   * vehicle brace: a vehicle on a collision course (or touching) -> head turned away, knees bent, arms out to fend it off / over the head on contact
+//   * wall catch: a stagger towards a wall puts the hands on the wall
+//   * muscle tone: a badly hurt body has weaker muscles (health scales the controllers' authority)
+static void NoteHit(Rag& r, int part, const jp::Vec3& worldPt, const jp::Vec3& dir, float sev) {
+    if (part < 0 || part >= P_COUNT || !Finite(worldPt) || !Finite(dir)) return;
+    r.euHitPart = part; r.euHitLocal = XfPoint(r.curT[part].Inversed(), worldPt); r.euHitDir = NormOr(dir, jp::Vec3(0, 0, 0));
+    r.euHitAge = 0.0f; r.euHitSev = std::min(1.0f, std::max(0.0f, sev));
+}
+struct RState { const jp::Vec3* pos; const jp::Quat* q; jp::Vec3 com, cvel, lat, fwd, chestAx; float tilt, auth, authR, health; bool inAir, standing; };
+static void AddReactions(Rag& r, ActPlan& P, const RState& S, float dt) {
+    if (!cfg.euEnabled) return;
+    const jp::Vec3 up(0, 0, 1), down(0, 0, -1);
+    r.euHitAge += dt;
+    const float tone = 0.35f + 0.65f * S.health;
+    const float k = S.authR * (cfg.euTone ? tone : 1.0f);
+    if (k < 0.04f) return;
+    auto shoulderOf = [&](int side) { int ua = side == 0 ? P_UARM_L : P_UARM_R; return XfPoint(r.curT[ua], r.localA[ua]); };
+    auto elbowOf = [&](int side) { int fa = side == 0 ? P_FARM_L : P_FARM_R; return XfPoint(r.curT[fa], r.localA[fa]); };
+    auto handOf = [&](int side) { int fa = side == 0 ? P_FARM_L : P_FARM_R; return XfPoint(r.curT[fa], r.localB[fa]); };
+    auto reach = [&](int side, const jp::Vec3& target, float w) {
+        int ua = side == 0 ? P_UARM_L : P_UARM_R, fa = side == 0 ? P_FARM_L : P_FARM_R;
+        AddGoal(P, ua, NormOr(target - shoulderOf(side), down), w); AddGoal(P, fa, NormOr(target - elbowOf(side), down), w);
+        P.on = true;
+    };
+    auto nearerArm = [&](const jp::Vec3& target) { return (handOf(0) - target).LengthSq() <= (handOf(1) - target).LengthSq() ? 0 : 1; };
+
+    // ---- 1. reaction to the last hit ----
+    const float T = std::max(0.3f, cfg.euReactSeconds);
+    if (r.euHitPart >= 0 && r.euHitAge < T) {
+        const float onset = SmoothBetween(r.euHitAge, 0.05f, 0.14f), fade = 1.0f - SmoothBetween(r.euHitAge, 0.55f * T, T);
+        const float w = std::min(1.0f, k * onset * fade * cfg.euHitStrength * (0.55f + 0.45f * r.euHitSev));
+        if (w > 0.02f) {
+            const int hp = r.euHitPart;
+            const jp::Vec3 wound = XfPoint(r.curT[hp], r.euHitLocal);
+            const jp::Vec3 hd = NormOr(r.euHitDir - up * r.euHitDir.GetZ(), jp::Vec3(0, 0, 0));           // horizontal direction the hit travelled
+            const bool legL = hp == P_THIGH_L || hp == P_CALF_L || hp == P_FOOT_L, legR = hp == P_THIGH_R || hp == P_CALF_R || hp == P_FOOT_R;
+            const bool armL = hp == P_UARM_L || hp == P_FARM_L, armR = hp == P_UARM_R || hp == P_FARM_R;
+            const bool head = hp == P_HEAD;
+            const bool torso = hp == P_CHEST || hp == P_PELVIS;
+            if (torso || head || legL || legR) {
+                int a0 = nearerArm(wound);
+                reach(a0, wound, w); reach(1 - a0, wound, w * 0.7f);                                      // both hands to the wound, the nearer one first
+            }
+            if (armL || armR) {
+                int side = armL ? 0 : 1;                                                                  // the hit arm is drawn in against the body, the other hand holds it
+                int ua = side == 0 ? P_UARM_L : P_UARM_R, fa = side == 0 ? P_FARM_L : P_FARM_R;
+                AddGoal(P, ua, NormOr(down * 0.7f + S.fwd * 0.25f, down), w); AddGoal(P, fa, NormOr(S.pos[P_CHEST] - elbowOf(side), down), w);
+                reach(1 - side, wound, w * 0.8f);
+            }
+            if (torso || legL || legR) {                                                                  // double over the wound
+                jp::Vec3 toward = hd.LengthSq() > 0.1f ? -hd : S.fwd;
+                if (legL || legR) { jp::Vec3 legPos = wound; jp::Vec3 d = legPos - S.pos[P_CHEST]; d = d - up * d.GetZ(); toward = NormOr(d, toward); }
+                AddGoal(P, P_CHEST, NormOr(up * (torso ? 0.62f : 0.72f) + toward * (torso ? 0.38f : 0.28f), up), w * 0.75f);
+            }
+            if (head) AddGoal(P, P_CHEST, NormOr(up * 0.8f + (hd.LengthSq() > 0.1f ? -hd : S.fwd) * 0.2f, up), w * 0.5f);
+            if (legL || legR) {                                                                           // the hit leg buckles, the other one takes the weight
+                int th = legL ? P_THIGH_L : P_THIGH_R, ca = legL ? P_CALF_L : P_CALF_R;
+                AddGoal(P, th, NormOr(S.fwd * 0.55f + down * 0.55f, down), w); AddGoal(P, ca, NormOr(-S.fwd * 0.95f + down * 0.15f, down), w);
+                P.on = true;
+            }
+            if (S.standing && hd.LengthSq() > 0.1f) AddGoal(P, P_HEAD, NormOr(-hd * 0.65f + up * 0.35f, up), w * 0.35f);      // look at where it came from
+            // stiffening reflex: the hit limb holds its current line for the first moment instead of flailing
+            if (!torso && !head && r.euHitAge < 0.25f) AddGoal(P, hp, S.q[hp].RotateAxisY(), w * 0.5f);
+        }
+    }
+    // ---- 2. vehicle brace ----
+    if (r.euCarT < 0.9f && cfg.euVehicleBrace > 0.0f) {
+        const float w = std::min(1.0f, k * SmoothBetween(0.9f - r.euCarT, 0.0f, 0.5f) * cfg.euVehicleBrace);
+        const jp::Vec3 cd = r.euCarDir;                                                                  // horizontal, from the body towards the vehicle
+        if (w > 0.03f && cd.LengthSq() > 0.1f) {
+            const bool contact = r.euCarT <= 0.02f;
+            jp::Vec3 tgtBase = S.pos[P_CHEST];
+            for (int side = 0; side < 2; side++) {
+                jp::Vec3 t = contact ? S.pos[P_HEAD] + up * 0.05f : tgtBase + cd * 0.55f + up * 0.12f;      // hands up over the head on contact, out to fend the car off before
+                reach(side, t, w);
+            }
+            AddGoal(P, P_HEAD, NormOr(-cd * 0.6f + up * 0.4f, up), w * 0.6f);                              // face turned away
+            for (int s2 = 0; s2 < 2; s2++) {
+                int th = s2 == 0 ? P_THIGH_L : P_THIGH_R, ca = s2 == 0 ? P_CALF_L : P_CALF_R;
+                AddGoal(P, th, NormOr(S.fwd * 0.45f + down * 0.7f, down), w * 0.8f); AddGoal(P, ca, NormOr(-S.fwd * 0.6f + down * 0.6f, down), w * 0.8f);   // knees bent
+            }
+            AddGoal(P, P_CHEST, NormOr(up * 0.85f - cd * 0.15f, up), w * 0.4f);
+            P.on = true;
+        }
+    }
+    // ---- 3. wall catch: staggering / falling towards a wall puts the hands on it ----
+    if (cfg.euWallBrace > 0.0f && !S.inAir) {
+        jp::Vec3 vh = S.cvel - up * S.cvel.GetZ(); float sp = vh.Length();
+        if (sp > 0.35f || S.tilt > 0.3f) {
+            jp::Vec3 d = sp > 0.5f ? vh / sp : NormOr(S.chestAx - up * S.chestAx.GetZ(), S.fwd);
+            jp::Vec3 from = S.pos[P_CHEST]; CVector hit, nrm;
+            if (Los(ToC(from), ToC(from + d * 1.1f), hit, nrm, r.ped) && std::fabs(nrm.z) < 0.6f) {
+                float dist = (ToJ(hit) - from).Length();
+                float w = std::min(1.0f, k * (1.0f - dist / 1.1f) * 1.6f * cfg.euWallBrace);
+                if (w > 0.03f) { jp::Vec3 tp = ToJ(hit); for (int side = 0; side < 2; side++) reach(side, tp + jp::Vec3(0, 0, side == 0 ? 0.04f : -0.04f), w); }
+            }
+        }
+    }
+}
 static void PlanActiveInner(Rag& r, float dt) {
     ActPlan& P = r.plan;
     P.on = false; for (int i = 0; i < P_COUNT; i++) { P.gw[i] = 0.0f; P.gdir[i] = jp::Vec3::sZero(); }
@@ -2885,6 +3025,7 @@ static void PlanActiveInner(Rag& r, float dt) {
     // 'auth' = how strongly the controllers hold posture / balance (no delay: a ped that was standing does not sag when the ragdoll starts);
     // 'authR' = the same after the reaction delay that follows every hit: reflexes (bracing, tucking, head protection) and recovery steps use this one
     float auth = cfg.arStrength * SmoothBetween(r.activeT, 0.0f, 0.6f) * (1.0f - r.suppress) * (scripted ? 0.0f : 1.0f);
+    if (cfg.euEnabled && cfg.euTone && r.ped) auth *= 0.35f + 0.65f * std::min(1.0f, std::max(0.0f, r.ped->m_fHealth / 100.0f));      // a badly hurt body has weaker muscles
     float authR = auth * SmoothBetween(r.sinceHit, cfg.arDelay, cfg.arDelay + 0.15f);
     r.authNow = auth;
 
@@ -3023,6 +3164,10 @@ static void PlanActiveInner(Rag& r, float dt) {
                 AddGoal(P, P_CHEST, NormOr(up + fwd * 0.15f, up), lw * 0.6f);
             }
         }
+    }
+    if (P.on || auth > 0.03f) {
+        RState rs{ pos, q, com, cvel, lat, fwd, chestAx, tilt, auth, authR, r.ped ? std::min(1.0f, std::max(0.0f, r.ped->m_fHealth / 100.0f)) : 1.0f, inAir, r.standingNow };
+        AddReactions(r, P, rs, dt);
     }
     // recovery preparation: straighten the limbs along the body line (works lying on the back and on the belly)
     if (prep > 0.0f) {
@@ -3188,6 +3333,16 @@ static bool g_diagDone = false;
 static bool PostStep(size_t index, float dt) {
     Rag& r = *g_rags[index];
 
+    // v2.8: a dead ragdoll is over when the game brings the ped back (hospital respawn after WASTED, a script, a cheat), and a dead PLAYER that
+    // the game moves far away is a respawn: the corpse is released, never carried along to the hospital
+    if (r.phase == 0 && r.dead) {
+        const bool playerRag = (r.ped == FindPlayerPed(-1));
+        if ((r.ped->m_fHealth > 0.0f && !PedInDeathState(r.ped)) || (playerRag && r.forceEnd)) {
+            Log("death: the %s is alive / moved again (health %.0f, ped state %d) - the dead ragdoll is released", playerRag ? "player" : "ped", r.ped->m_fHealth, PedStateOf(r.ped));
+            FinishRag(index, false); return true;
+        }
+    }
+
     // phase 1: the skeleton belongs to GTA again, we only cross-fade into it (done in the render hook)
     if (r.phase == 1) {
         if (InVehicle(r.ped) || PedClumpPtr(r.ped) != r.clump || r.ped->m_fHealth <= 0.0f) { FinishRag(index, false); return true; }
@@ -3195,7 +3350,8 @@ static bool PostStep(size_t index, float dt) {
         r.getupT += dt;
         SetPedVel(r.ped, CVector(0, 0, 0));                              // nothing may slide the ped while it gets up
         bool animDone = true;
-        if (r.animOn) { animDone = EnforceGetUp(r); SetPedHeading(r.ped, r.getupHeading); }
+        if (r.animOn) animDone = EnforceGetUp(r);
+        SetPedHeading(r.ped, r.getupHeading);                          // also tells the game's AI (m_fHeadingCurrent / Goal): it must not turn the ped back during the get-up
 #if !RD_PED_RENDER_EVENT
         ApplyBlend(r);
 #endif
@@ -3236,6 +3392,21 @@ static bool PostStep(size_t index, float dt) {
     }
     if (bad) { Log("ragdoll produced an invalid position - ended and the ped was put back"); FinishRag(index, true); return true; }
     r.hasPose = true;
+    // ---- v2.8 render pose: physics runs at a fixed rate, frames do not. Drawing the newest physics state makes the pose advance 0, 1 or 2 steps
+    // per frame at random, and at 35 m/s that is a 0.6 m stutter the camera follows. The pose that is drawn is the state between the last two
+    // steps, at the fraction of a step that is left over in the accumulator ----
+    {
+        if (!r.hasPrev) { for (int p = 0; p < P_COUNT; p++) r.prevT[p] = r.curT[p]; r.hasPrev = true; }
+        float alpha = (cfg.smoothRender && g_stepH > 0.0f) ? std::min(1.0f, std::max(0.0f, g_accum / g_stepH)) : 1.0f;
+        for (int p = 0; p < P_COUNT; p++) {
+            jp::Vec3 a = r.prevT[p].GetTranslation(), b = r.curT[p].GetTranslation();
+            jp::Quat qa = r.prevT[p].GetQuaternion(), qb = r.curT[p].GetQuaternion();
+            if (qa.Dot(qb) < 0.0f) qb = -qb;
+            jp::Quat qi = (qa + (qb - qa) * alpha).Normalized();            // nlerp: the rotation between two steps is tiny
+            if (!Finite(a) || !Finite(b)) { r.drawT[p] = r.curT[p]; continue; }
+            r.drawT[p] = jp::Mat44::sRotationTranslation(qi, a + (b - a) * alpha);
+        }
+    }
 
     // pairs that were switched off only because they overlapped at the start become solid again as soon as they have moved apart
     if (r.filter && ((++r.pairTick) % 3) == 0) {
@@ -3255,7 +3426,25 @@ static bool PostStep(size_t index, float dt) {
     }
 
     // the ped follows the pelvis, so camera, targeting and AI stay with the body
-    CVector pelC = ToC(r.curT[P_PELVIS].GetTranslation());
+    // The entity (camera target) follows the pelvis at rest, but a tumbling body's pelvis wobbles +-0.3 m around its centre of mass while the
+    // centre of mass itself flies a smooth arc. The offset between the two is low-passed with a time constant that grows with speed, so the
+    // camera sees the smooth arc in flight and the pelvis when the body lies still.
+    jp::Vec3 pelDraw = r.drawT[P_PELVIS].GetTranslation();
+    if (cfg.smoothRender) {
+        jp::Vec3 comD = jp::Vec3::sZero(), comV = jp::Vec3::sZero(); float Mt = 0.0f;
+        for (int p = 0; p < P_COUNT; p++) { comD += r.drawT[p].GetTranslation() * r.mass[p]; comV += bi.GetLinearVelocity(r.body[p]) * r.mass[p]; Mt += r.mass[p]; }
+        if (Mt > 1.0f) {
+            comD /= Mt; comV /= Mt;
+            jp::Vec3 rel = pelDraw - comD;
+            float spd = comV.Length();
+            float k = SmoothBetween(spd, cfg.anchorSpeedLo, cfg.anchorSpeedHi);
+            float tau = cfg.anchorSlowTau + (cfg.anchorFastTau - cfg.anchorSlowTau) * k;
+            if (!r.relInit || !Finite(r.relLP)) { r.relLP = rel; r.relInit = true; }
+            else r.relLP += (rel - r.relLP) * (1.0f - std::exp(-dt / tau));
+            if (Finite(r.relLP)) pelDraw = comD + r.relLP;
+        }
+    }
+    CVector pelC = ToC(pelDraw);
     // Never let the GTA actor origin follow a pelvis that has already penetrated the map.
     float groundZ = 0.0f;
     bool haveGround = SmoothGround(r, pelC.x, pelC.y, groundZ);
@@ -3269,7 +3458,7 @@ static bool PostStep(size_t index, float dt) {
     // floor next to a lying body those rays start inside the ground / kerb and hit it at once, so the player could not target anything.
     // The origin is kept at standing height above the ground instead (the visible body is unaffected).
     const bool isPlayerRag = (r.ped == FindPlayerPed(-1));
-    if (isPlayerRag && cfg.liftPlayerOrigin && haveGround && r.ped->m_fHealth > 0.0f) {
+    if (isPlayerRag && cfg.liftPlayerOrigin && haveGround) {                   // v2.8: also while dead - the game's death camera expects the origin at standing height
         float want = groundZ + cfg.aimOriginHeight;
         if (entityPos.z < want) entityPos.z = want;
     }
@@ -3298,6 +3487,17 @@ static bool PostStep(size_t index, float dt) {
     r.restTimer = maxSpeed < cfg.restSpeed ? r.restTimer + dt : 0.0f;
     bool alive = r.ped->m_fHealth > 0.0f;
     if (!alive) r.dead = true;
+    if (!alive) {
+        if (!PedInDeathState(r.ped)) {
+            r.deadNoStateT += dt;
+            if (r.deadNoStateT > 0.5f && !r.killSent) {                  // health is 0 but no die task ran for half a second (another mod / script wrote it)
+                r.killSent = true;
+                bool ok = KillPedLikeGame(r.ped);
+                Log("death: %s has 0 health but the game ped state is %d (not DIE / DEAD) - %s", isPlayerRag ? "the player" : "a ped", PedStateOf(r.ped), ok ? "the game was told to kill it (CTaskComplexDie)" : "this SDK cannot queue the die task");
+            }
+        } else r.deadNoStateT = 0.0f;
+        if (isPlayerRag && !r.deathLogged) { r.deathLogged = true; Log("death: the player died while ragdolling (ped state %d)", PedStateOf(r.ped)); }
+    }
 #if RD_HAS_ANIMMGR
     if ((r.animCullT += dt) > 0.4f) {                                    // keep facial / partial animations from piling up while the hierarchy is locked
         r.animCullT = 0.0f;
@@ -3648,7 +3848,7 @@ static void HurtRag(Rag& r, float dmg, DWORD now) {
     float before = p->m_fHealth;
     float arm = p->m_fArmour;
     if (arm > 0.0f) { float a = std::min(arm, dmg); p->m_fArmour -= a; dmg -= a; }
-    p->m_fHealth = std::max(0.0f, p->m_fHealth - dmg);
+    DamagePed(p, dmg);                                        // lethal damage goes through the game's die task (see KillPedLikeGame)
     r.prevHealth -= (before - p->m_fHealth);                  // our own damage is not a "weapon hit" for the health-loss reaction
 }
 
@@ -3721,22 +3921,193 @@ template <class C> static bool CameraRay(C& cam, jp::Vec3& o, jp::Vec3& d) {
         return d.Length() > 0.5f;
     } else return false;
 }
+// A shot is seen as the weapon's next-shot timer being rewritten (or the clip losing a round). The Plugin SDK's members are m_nSelectedWepSlot,
+// m_eWeaponType and m_nTimeForNextShot; v2.7 looked for m_nActiveWeaponSlot / m_nType, found neither and so no shot at a ragdoll was ever seen.
+template <class W> static int WeaponTypeOf(W& w) {
+    if constexpr (requires { (int)w.m_eWeaponType; }) return (int)w.m_eWeaponType;
+    else if constexpr (requires { (int)w.m_nType; }) return (int)w.m_nType;
+    else return -1;
+}
+template <class W> static float WeaponDamageOf(W& w, float def) {
+#if RD_HAS_WINFO
+    if constexpr (requires { CWeaponInfo::GetWeaponInfo(w.m_eWeaponType, 1)->m_nDamage; }) {
+        if (auto* wi = CWeaponInfo::GetWeaponInfo(w.m_eWeaponType, 1)) return (float)wi->m_nDamage;
+    } else if constexpr (requires { CWeaponInfo::GetWeaponInfo(w.m_nType, 1)->m_nDamage; }) {
+        if (auto* wi = CWeaponInfo::GetWeaponInfo(w.m_nType, 1)) return (float)wi->m_nDamage;
+    }
+#endif
+    return def;
+}
+template <class P> static constexpr bool kCanSeeShots = requires(P* pl) { pl->m_aWeapons[0].m_nTimeForNextShot; } && kHasWepSlot<P>;
 template <class P> static bool PlayerShot(P* pl, float& dmg) {
-    if constexpr (requires { pl->m_aWeapons[0].m_nTimeForNextShot; pl->m_nActiveWeaponSlot; }) {
-        static int s_slot = -1; static unsigned s_next = 0;
-        int slot = (int)pl->m_nActiveWeaponSlot;
+    if constexpr (kCanSeeShots<P>) {
+        static int s_slot = -1; static unsigned s_next = 0; static int s_ammo = -1;
+        int slot = PedActiveSlot(pl);
+        if (slot < 0 || slot > 12) { s_slot = -1; return false; }
         auto& w = pl->m_aWeapons[slot];
         unsigned nx = (unsigned)w.m_nTimeForNextShot;
-        bool shot = slot >= 2 && slot <= 7 && slot == s_slot && nx != s_next && nx > (unsigned)CTimer::m_snTimeInMilliseconds;
-        s_slot = slot; s_next = nx;
-        dmg = 25.0f;
-#if RD_HAS_WINFO
-        if constexpr (requires { CWeaponInfo::GetWeaponInfo(w.m_nType, 1)->m_nDamage; }) {
-            auto* wi = CWeaponInfo::GetWeaponInfo(w.m_nType, 1);
-            if (wi) dmg = (float)wi->m_nDamage;
-        }
+        int ammo = -1;
+        if constexpr (requires { (int)w.m_nAmmoInClip; }) ammo = (int)w.m_nAmmoInClip;
+        const bool same = (slot == s_slot);
+        const bool timerShot = same && nx != s_next && nx > (unsigned)CTimer::m_snTimeInMilliseconds;
+        const bool ammoShot = same && ammo >= 0 && s_ammo >= 0 && ammo < s_ammo;
+        s_slot = slot; s_next = nx; s_ammo = ammo;
+        dmg = WeaponDamageOf(w, 25.0f);
+        return slot >= 2 && slot <= 7 && (timerShot || ammoShot);
+    } else return false;
+}
+
+// ---- v2.8 hit system: bullets and melee against ragdolls (living AND dead) ----
+// The game cannot hit a ragdoll (its collision is off, and a standing ped's collision model is not where the lying body is), so every hit is
+// found here with the ragdoll's own capsules and applied as: a real impulse at the point of impact on the body part (a hit off the axis spins
+// the part and the joints carry it through the body), a small shove of the whole body, damage (living only), blood and a sound.
+template <class F> static void BloodImpl(F& fx, const jp::Vec3& pt, const jp::Vec3& dir, int amount) {
+    if constexpr (requires(CVector& a, CVector& b) { fx.AddBlood(a, b, 1, 1.0f); }) {
+        CVector o(pt.GetX(), pt.GetY(), pt.GetZ()), d(dir.GetX(), dir.GetY(), dir.GetZ());
+        fx.AddBlood(o, d, amount, 1.0f);
+    }
+}
+static void SpawnBlood(const jp::Vec3& pt, const jp::Vec3& dir, int amount) {
+#if RD_HAS_FX
+    if (cfg.bulletBlood && Finite(pt) && Finite(dir)) BloodImpl(g_fx, pt, dir, amount);
+#else
+    (void)pt; (void)dir; (void)amount;
 #endif
-        return shot;
+}
+template <class P> static void SetLastDamager(P* v, CPed* attacker) {
+    if constexpr (requires { v->m_pLastEntityDamage = (CEntity*)attacker; }) { if (attacker) v->m_pLastEntityDamage = (CEntity*)attacker; }
+}
+static void ApplyHit(Rag& hit, int part, const jp::Vec3& ptIn, const jp::Vec3& dirIn, float impulse, float dmg, bool bullet, CPed* attacker, DWORD now) {
+    if (!g_phys || part < 0 || part >= P_COUNT || hit.body[part].IsInvalid() || !Finite(dirIn) || dirIn.LengthSq() < 1e-6f || !(impulse > 0.0f)) return;
+    jp::BodyInterface& bi = g_phys->GetBodyInterface();
+    jp::Vec3 dir = dirIn.Normalized();
+    jp::Vec3 pt = Finite(ptIn) ? ptIn : bi.GetCenterOfMassPosition(hit.body[part]);
+    float m = std::max(0.5f, hit.mass[part]);
+    float J = std::min(impulse, m * (bullet ? 7.0f : 5.5f));               // one hit never gives a part more than ~7 / 5.5 m/s
+    bi.AddImpulse(hit.body[part], dir * J, jp::RVec3(pt));
+    NoteHit(hit, part, pt, dir, std::min(1.0f, J / 70.0f));          // the reaction layer reacts to WHERE and from which direction it was hit
+    float shove = std::min(3.5f, J / 55.0f) * 0.6f;                         // the whole body: a corpse slides, a living ragdoll is knocked back
+    if (shove > 0.05f) ThrowRag(hit, dir + jp::Vec3(0, 0, 0.12f), shove, part);
+    CPed* v = hit.ped;
+    if (v && v->m_fHealth > 0.0f && dmg > 0.0f && !PedCollision(v) && !PedImmune(v, v == FindPlayerPed(-1))) {   // collision on: the game already hurt it
+        float before = v->m_fHealth;
+        float mul = (part == P_HEAD) ? cfg.headshotMul : ((part == P_CHEST || part == P_PELVIS) ? 1.0f : 0.7f);
+        float d = dmg * mul;
+        float arm = v->m_fArmour;
+        if (arm > 0.0f) { float a = std::min(arm, d); v->m_fArmour -= a; d -= a; }
+        if (d > 0.0f) DamagePed(v, d);
+        hit.prevHealth -= (before - v->m_fHealth);                          // our own damage is not a "weapon hit" for the health-loss reaction
+        SetLastDamager(v, attacker);                                        // so the game knows who did it (kill credit)
+        if (v->m_fHealth > 0.0f) RagVoice(hit, false);
+    }
+    SpawnBlood(pt, dir * -1.0f, bullet ? 12 : 6);
+    PlayRagSound("impact_body", pt);
+    hit.lastHitMs = now;
+}
+// closest points of two segments (Ericson, Real-Time Collision Detection 5.1.9); returns the squared distance
+static float SegSegDistSq(const jp::Vec3& p1, const jp::Vec3& q1, const jp::Vec3& p2, const jp::Vec3& q2, jp::Vec3& c1, jp::Vec3& c2) {
+    jp::Vec3 d1 = q1 - p1, d2 = q2 - p2, r = p1 - p2;
+    float a = d1.Dot(d1), e = d2.Dot(d2), f = d2.Dot(r), s = 0.0f, t = 0.0f; const float eps = 1e-8f;
+    auto cl = [](float x) { return std::min(1.0f, std::max(0.0f, x)); };
+    if (a <= eps && e <= eps) { c1 = p1; c2 = p2; return (c1 - c2).LengthSq(); }
+    if (a <= eps) { t = cl(f / e); }
+    else {
+        float c = d1.Dot(r);
+        if (e <= eps) { s = cl(-c / a); }
+        else {
+            float b = d1.Dot(d2), den = a * e - b * b;
+            s = den > eps ? cl((b * f - c * e) / den) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) { t = 0.0f; s = cl(-c / a); } else if (t > 1.0f) { t = 1.0f; s = cl((b - c) / a); }
+        }
+    }
+    c1 = p1 + d1 * s; c2 = p2 + d2 * t; return (c1 - c2).LengthSq();
+}
+template <class P> static bool FightingImpl(P* p) {
+    if constexpr (requires { p->m_pIntelligence->GetTaskFighting(); }) return p->m_pIntelligence && p->m_pIntelligence->GetTaskFighting() != nullptr;
+    else return false;
+}
+// Punches, kicks and melee weapons: the hands, the feet (and the tip of a melee weapon) of every ped next to a ragdoll are swept against the
+// ragdoll's capsules. Only a limb that moves fast RELATIVE TO ITS OWN BODY counts (a running arm swing is 3-4 m/s, a punch 7-10), and a fighting
+// ped (the game's fight task is active) needs less. The momentum is the striking mass times the limb speed: a punch moves a head, hardly a chest.
+struct LimbTrack { jp::Vec3 pos[5]; bool ok[5] = {false, false, false, false, false}; CVector body; bool haveBody = false; DWORD cd[5] = {0, 0, 0, 0, 0}; DWORD seen = 0; };
+static std::unordered_map<CPed*, LimbTrack> g_limbs;
+static void MeleeTick(CPed* player, DWORD now) {
+    if (!cfg.meleeHits || !cfg.hitSystem || !g_phys) { g_limbs.clear(); return; }
+    bool any = false;
+    for (Rag* r : g_rags) if (r->phase == 0 && r->hasPose) { any = true; break; }
+    if (!any) { g_limbs.clear(); return; }
+    std::vector<CPed*> peds;
+    if (!EnumPeds(peds)) peds.clear();
+    if (player && std::find(peds.begin(), peds.end(), player) == peds.end()) peds.push_back(player);
+    const float dt = std::max(g_frameDt, 1.0f / 200.0f);
+    jp::BodyInterface& bi = g_phys->GetBodyInterface();
+    static const int kLimbBone[5] = { 24, 34, 44, 54, 24 };                  // R hand, L hand, L toe, R toe, melee weapon tip (R hand + along the forearm)
+    for (CPed* a : peds) {
+        if (!a || a->m_fHealth <= 0.0f || InVehicle(a)) continue;
+        Rag* own = FindRag(a);
+        if (own && own->phase == 0) { g_limbs.erase(a); continue; }          // a ragdolling ped does not punch
+        CVector ap = PedPos(a);
+        bool near = false;
+        for (Rag* r : g_rags) if (r->phase == 0 && r->ped != a && r->hasPose) { CVector rp = PedPos(r->ped); if ((ap.x - rp.x) * (ap.x - rp.x) + (ap.y - rp.y) * (ap.y - rp.y) < 3.2f * 3.2f) { near = true; break; } }
+        LimbTrack& T = g_limbs[a]; T.seen = now;
+        CVector bodyV(0, 0, 0);
+        if (T.haveBody) bodyV = CVector((ap.x - T.body.x) / dt, (ap.y - T.body.y) / dt, (ap.z - T.body.z) / dt);
+        T.body = ap; T.haveBody = true;
+        if (!near) { for (int k = 0; k < 5; k++) T.ok[k] = false; continue; }
+        const bool fighting = FightingImpl(a);
+        const int wslot = PedActiveSlot(a);
+        for (int k = 0; k < 5; k++) {
+            jp::Vec3 cur; CVector bp;
+            if (k < 4) { if (!GetBone(a, kLimbBone[k], bp)) { T.ok[k] = false; continue; } cur = ToJ(bp); }
+            else {
+                CVector hnd, elb;
+                if (wslot != 1 || !GetBone(a, 24, hnd) || !GetBone(a, 23, elb)) { T.ok[k] = false; continue; }
+                jp::Vec3 d = ToJ(hnd) - ToJ(elb); if (d.Length() < 0.05f) { T.ok[k] = false; continue; }
+                cur = ToJ(hnd) + d.Normalized() * 0.65f;
+            }
+            if (!Finite(cur)) { T.ok[k] = false; continue; }
+            if (!T.ok[k]) { T.pos[k] = cur; T.ok[k] = true; continue; }
+            jp::Vec3 last = T.pos[k]; T.pos[k] = cur;
+            jp::Vec3 v = (cur - last) * (1.0f / dt) - jp::Vec3(bodyV.x, bodyV.y, bodyV.z);
+            float sp = v.Length();
+            float thr = fighting ? cfg.meleeMinSpeed * 0.65f : cfg.meleeMinSpeed;
+            if (sp < thr || sp > 45.0f || (int)(now - T.cd[k]) < 350) continue;
+            const float rl = (k == 4) ? 0.09f : (k >= 2 ? 0.12f : 0.10f);
+            for (Rag* r : g_rags) {
+                if (r->phase != 0 || r->ped == a || !r->hasPose) continue;
+                if ((cur - bi.GetCenterOfMassPosition(r->body[P_PELVIS])).Length() > 2.6f) continue;
+                int bestP = -1; float bestD = 1e9f; jp::Vec3 bc1 = jp::Vec3::sZero(), bc2 = jp::Vec3::sZero();
+                for (int p = 0; p < P_COUNT; p++) {
+                    if (r->body[p].IsInvalid()) continue;
+                    jp::Vec3 A = XfPoint(r->curT[p], r->localA[p]), B = XfPoint(r->curT[p], r->localB[p]), c1, c2;
+                    float d2 = SegSegDistSq(last, cur, A, B, c1, c2), lim = rl + PartRad(p);
+                    if (d2 < lim * lim && d2 < bestD) { bestD = d2; bestP = p; bc1 = c1; bc2 = c2; }
+                }
+                if (bestP < 0) continue;
+                jp::Vec3 dir = v.Normalized();
+                jp::Vec3 off = bc1 - bc2; jp::Vec3 pt = (off.Length() > 1e-4f) ? bc2 + off.Normalized() * PartRad(bestP) : bc2;
+                float em = (k == 4) ? 1.6f : (k >= 2 ? 4.0f : 2.8f);          // striking mass: weapon, leg, forearm + fist (kg)
+                float J = em * sp * 1.25f * cfg.meleeImpulse;
+                float dmg = (k == 4) ? cfg.meleeWeaponDamage : (k >= 2 ? cfg.meleeKickDamage : cfg.meleeFistDamage);
+                T.cd[k] = now;
+                ApplyHit(*r, bestP, pt, dir + jp::Vec3(0, 0, 0.08f), J, dmg, false, a, now);
+                break;
+            }
+        }
+    }
+    for (auto it = g_limbs.begin(); it != g_limbs.end();) { if ((int)(now - it->second.seen) > 2000) it = g_limbs.erase(it); else ++it; }
+}
+// the ray the game itself uses for the player's shot: Find3rdPersonCamTargetVector(range, muzzle) -> from the camera towards the aimed point
+template <class C> static bool GameAimRay(C& cam, CPed* pl, jp::Vec3& o, jp::Vec3& d) {
+    if constexpr (requires(CVector a, CVector b) { cam.Find3rdPersonCamTargetVector(60.0f, a, &a, &b); }) {
+        CVector mz;
+        if (!GetBone(pl, 24, mz)) { CVector pp = PedPos(pl); mz = CVector(pp.x, pp.y, pp.z + 0.4f); }
+        CVector src, tgt;
+        cam.Find3rdPersonCamTargetVector(60.0f, mz, &src, &tgt);
+        jp::Vec3 dd = jp::Vec3(tgt.x - src.x, tgt.y - src.y, tgt.z - src.z);
+        if (!Finite(dd) || dd.Length() < 2.0f) return false;
+        o = jp::Vec3(src.x, src.y, src.z); d = dd.Normalized(); return true;
     } else return false;
 }
 static void WeaponTick(CPed* player, DWORD now) {
@@ -3764,13 +4135,14 @@ static void WeaponTick(CPed* player, DWORD now) {
     bool anyOther = false;
     for (Rag* r : g_rags) if (r->phase == 0 && r->ped != player) { anyOther = true; break; }
     float wdmg = 25.0f;
-    if (!anyOther || !PlayerShot(player, wdmg)) return;
+    if (!cfg.hitSystem || !anyOther || !PlayerShot(player, wdmg)) return;
     jp::Vec3 org, dir;
-    bool haveCam = false;
+    bool haveRay = false;
 #if RD_HAS_CAM
-    haveCam = CameraRay(TheCamera, org, dir);
+    haveRay = GameAimRay(TheCamera, player, org, dir);
+    if (!haveRay) haveRay = CameraRay(TheCamera, org, dir);
 #endif
-    if (!haveCam) {
+    if (!haveRay) {
         jp::Mat44 pm;
         if (!PedMatrix(player, pm)) return;
         org = pm.GetTranslation() + jp::Vec3(0, 0, 0.6f); dir = pm.GetAxisY();
@@ -3789,17 +4161,74 @@ static void WeaponTick(CPed* player, DWORD now) {
     if (!hit || hit->phase != 0 || hit->ped == player) return;
     int part = -1;
     for (int p = 0; p < P_COUNT; p++) if (hit->body[p] == res.mBodyID) part = p;
-    // the game does not see a ragdoll whose collision is off, so the damage is applied here; with collision on the game already hurt it
-    if (!PedCollision(hit->ped) && hit->ped->m_fHealth > 0.0f && !PedImmune(hit->ped, false)) {
-        float before = hit->ped->m_fHealth;
-        hit->ped->m_fHealth = std::max(0.0f, before - wdmg);
-        hit->prevHealth -= (before - hit->ped->m_fHealth);
-    }
-    ThrowRag(*hit, dir + jp::Vec3(0, 0, 0.15f), std::min(10.0f, std::max(2.0f, wdmg * 0.25f)) * cfg.weaponImpulse, part);
-    hit->lastHitMs = now;
+    jp::Vec3 pt = org + dir * (60.0f * res.mFraction);
+    ApplyHit(*hit, part, pt, dir + jp::Vec3(0, 0, 0.05f), std::min(150.0f, std::max(6.0f, wdmg * 1.2f)) * cfg.weaponImpulse, wdmg, true, player, now);
 }
 
 static void EndAll(bool recover) { while (!g_rags.empty()) FinishRag(g_rags.size() - 1, recover); }
+
+// ---- v2.8: vehicle-aware stepping, render interpolation ----
+// The speed of the fastest vehicle that is close to a ragdoll (per ragdoll in Rag::nearVehSpeed, and the maximum as the return value).
+// A vehicle moves its collision box 0.3-0.5 m per 1/60 s step at 20-30 m/s; the thin limb capsules are then hit "from inside" and the
+// depenetration flings them out at about TWICE the vehicle's speed with the joints up to 28 cm apart (measured by tests/test_car_hit.cpp).
+static float NearFastVehicles() {
+    float best = 0.0f;
+    for (Rag* r : g_rags) { r->euCarT = 99.0f; r->nearVehSpeed = 0.0f; r->vehContactT = std::max(0.0f, r->vehContactT - g_frameDt); if (r->vehContactT <= 0.0f) r->capVehSpeed = 0.0f; }
+    if (!cfg.vehSubstep || g_vehs.empty() || !g_phys) return 0.0f;
+    jp::BodyInterface& bi = g_phys->GetBodyInterface();
+    for (const VehInfo& vi : g_vehs) {
+        float sp = vi.vel.Length();
+        if (sp < 6.0f) continue;
+        jp::Vec3 c = vi.m.GetTranslation();
+        float reach = 5.0f + vi.half.Length() + sp * 0.35f;
+        float margin = 0.5f + sp / std::max(20.0f, cfg.stepHz);               // a body this close is hit within the next step
+        for (Rag* r : g_rags) {
+            if (r->phase != 0 || r->body[P_PELVIS].IsInvalid()) continue;
+            jp::Vec3 pel = bi.GetCenterOfMassPosition(r->body[P_PELVIS]);
+            if ((pel - c).LengthSq() > reach * reach) continue;
+            r->nearVehSpeed = std::max(r->nearVehSpeed, sp);
+            best = std::max(best, sp);
+            { jp::Vec3 toV = c - pel; toV.SetZ(0.0f); float dist = toV.Length();                           // time to contact: the vehicle is heading at the body
+              jp::Vec3 vd = vi.vel; vd.SetZ(0.0f); float vs = vd.Length();
+              if (vs > 4.0f && dist > 0.01f && vd.Dot(-toV) > 0.6f * vs * dist) {
+                  float ttc = std::max(0.0f, dist - std::max(vi.half.GetX(), vi.half.GetY())) / vs;
+                  if (ttc < r->euCarT) { r->euCarT = ttc; r->euCarDir = toV / dist; } } }
+            for (int p = 0; p < P_COUNT; p++) {                               // is any body part inside the vehicle's (grown) box?
+                if (r->body[p].IsInvalid()) continue;
+                jp::Vec3 d = bi.GetCenterOfMassPosition(r->body[p]) - c;
+                jp::Vec3 lc(d.Dot(vi.m.GetAxisX()) - vi.ctr.GetX(), d.Dot(vi.m.GetAxisY()) - vi.ctr.GetY(), d.Dot(vi.m.GetAxisZ()) - vi.ctr.GetZ());
+                if (std::fabs(lc.GetX()) < vi.half.GetX() + margin && std::fabs(lc.GetY()) < vi.half.GetY() + margin && std::fabs(lc.GetZ()) < vi.half.GetZ() + margin) {
+                    r->capVehSpeed = std::max(r->capVehSpeed, sp); r->vehContactT = 0.5f; r->euCarT = 0.0f; break;
+                }
+            }
+        }
+    }
+    return best;
+}
+// no body of a ragdoll next to a vehicle may move faster than the vehicle itself (an inelastic push cannot do that: the extra speed is the solver's
+// depenetration energy, and it is what pulls the joints apart)
+static void LimitToVehicleSpeed(Rag& r) {
+    if (r.capVehSpeed <= 0.0f || !g_phys) return;
+    jp::BodyInterface& bi = g_phys->GetBodyInterfaceNoLock();
+    float cap = r.capVehSpeed * cfg.vehSpeedCap + 1.5f;
+    for (int p = 0; p < P_COUNT; p++) {
+        if (r.body[p].IsInvalid()) continue;
+        jp::Vec3 v = bi.GetLinearVelocity(r.body[p]); float l = v.Length();
+        if (l > cap && Finite(v)) bi.SetLinearVelocity(r.body[p], v * (cap / l));
+    }
+}
+// the pose before the physics step that is about to run (render interpolation blends between this and the pose after it)
+static void SnapshotPrev(Rag& r) {
+    if (!g_phys || !r.hasPose) return;
+    jp::BodyInterface& bi = g_phys->GetBodyInterfaceNoLock();
+    for (int p = 0; p < P_COUNT; p++) {
+        if (r.body[p].IsInvalid()) continue;
+        jp::Vec3 com = bi.GetCenterOfMassPosition(r.body[p]);
+        if (!Finite(com)) continue;
+        r.prevT[p] = jp::Mat44::sRotationTranslation(bi.GetRotation(r.body[p]), com);
+    }
+    r.hasPrev = true;
+}
 
 static void Process() {
     if (g_failed || g_mta) return;
@@ -3807,7 +4236,7 @@ static void Process() {
     if (now + 500 < g_lastN) {                                            // the game clock went backwards: a save was loaded. Every ped pointer is stale.
         Log("game time went backwards (save loaded?) - dropping all ragdolls without touching the peds");
         for (Rag* r : g_rags) DestroyRag(r);
-        g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies(); g_facePins.clear();
+        g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies();
     }
     float dt = (float)(int)(now - g_lastN) / 1000.0f;
     g_lastN = now;
@@ -3844,9 +4273,8 @@ static void Process() {
     live.insert(player);
     for (size_t i = 0; i < g_rags.size();) { if (!live.count(g_rags[i]->ped)) { DestroyRag(g_rags[i]); g_rags.erase(g_rags.begin() + i); } else i++; }
     for (auto it = g_mem.begin(); it != g_mem.end();) { if (!live.count(it->first)) it = g_mem.erase(it); else ++it; }
-    for (size_t i = 0; i < g_facePins.size();) { if (!live.count(g_facePins[i].ped)) g_facePins.erase(g_facePins.begin() + i); else i++; }     // a ped that was destroyed / streamed out takes its face limiter with it
 
-    if (!cfg.enabled) { EndAll(true); ClearProxies(); g_facePins.clear(); return; }
+    if (!cfg.enabled) { EndAll(true); ClearProxies(); return; }
     if (dt <= 0.0f) return;                                               // game paused
 
     // vehicles near the player (for hit detection and collision proxies)
@@ -3998,16 +4426,21 @@ static void Process() {
         SelectActive(playerPos);
         for (Rag* r : g_rags) if (r->phase == 0) PlanActive(*r, dt);
 
-        // step the simulation at a fixed rate
-        float h = 1.0f / cfg.stepHz;
+        // step the simulation at a fixed rate; the step is divided while a fast vehicle is next to a ragdoll (see NearFastVehicles)
+        float hBase = 1.0f / cfg.stepHz;
+        float vehNear = NearFastVehicles();
+        int sub = 1;
+        if (vehNear > 6.0f) sub = std::min(cfg.vehMaxSub, std::max(1, (int)std::ceil(vehNear * hBase / cfg.vehStepTravel)));
+        float h = hBase / (float)sub;
+        g_stepH = h;
         g_accum += dt;
-        int steps = 0;
-        while (g_accum >= h && steps < cfg.maxSubsteps) {
-            for (Rag* r : g_rags) if (r->phase == 0) { ApplyActive(*r); ApplyArmTorso(*r, h); ApplyAirDrag(*r); }
+        int steps = 0, maxSteps = cfg.maxSubsteps * sub;
+        while (g_accum >= h && steps < maxSteps) {
+            for (Rag* r : g_rags) if (r->phase == 0) { SnapshotPrev(*r); ApplyActive(*r); ApplyArmTorso(*r, h); ApplyAirDrag(*r); }
             g_phys->Update(h, 1, g_temp, g_jobs); g_accum -= h; steps++;
-            for (Rag* r : g_rags) if (r->phase == 0) GovernJoints(*r);
+            for (Rag* r : g_rags) if (r->phase == 0) { GovernJoints(*r); LimitToVehicleSpeed(*r); }
         }
-        if (g_accum > h * cfg.maxSubsteps) g_accum = 0.0f;
+        if (g_accum > h * maxSteps) g_accum = 0.0f;
     } else ClearProxies();
 
     if (anyPhysics && cfg.gameSweep) for (Rag* r : g_rags) if (r->phase == 0 && r->ped && live.count(r->ped)) {
@@ -4018,7 +4451,7 @@ static void Process() {
     g_listener = playerPos;
     BlockMeleeTasks();
     if (anyPhysics) HandleImpacts(live, player, playerPos, localOnly); else g_impacts.clear();
-    if (g_phys) WeaponTick(player, now);
+    if (g_phys) { WeaponTick(player, now); MeleeTick(player, now); }
     for (size_t i = 0; i < g_rags.size();) { if (!PostStep(i, dt)) i++; }
 }
 
@@ -4026,10 +4459,9 @@ static void Process() {
 // runs right before a ped is drawn: re-apply the pose in case the game recomputed the skeleton after our update
 static void PedRenderHook(CPed* ped) {
     Rag* r = FindRag(ped);
-    if (!r) { if (!g_facePins.empty()) FacePinFor(ped); return; }
+    if (!r) return;
     if (r->phase == 1) {
         ApplyBlend(*r);                                                    // get-up: cross-fade into GTA's animation pose
-        if (cfg.faceHold && r->pin) ApplyFacePin(*r->pin, 1.0f);          // face limiter (see FacePin)
         return;
     }                         // get-up: cross-fade into GTA's animation pose
     if (!r->hasPose) return;
@@ -4078,6 +4510,8 @@ static void WriteLogHeader() {
     fprintf(f, "bone ids / node parents (hierarchical get-up blend): %d\n", (int)kNodeIdsOk);
     fprintf(f, "game physics flags settable (targetable ragdolls): %d   pad (melee block): %d   camera (shot ray): %d   weapon info: %d   ped speech (Say): %d\n",
             (int)kHasPhysFlags<CPed>, (int)RD_HAS_PAD, (int)RD_HAS_CAM, (int)RD_HAS_WINFO, (int)kHasSay<CPed>);
+    fprintf(f, "v2.8: death pipeline (die task can be queued): %d   ped state readable: %d   ped heading fields found: %d   weapon slot readable: %d\n",
+            (int)GameKillAvailable<CPed>(), (int)PedStateReadable<CPed>(), (int)HeadingFieldsFound<CPed>(), (int)kHasWepSlot<CPed>);
     fprintf(f, "sound folder: %s\n", cfg.soundDir.c_str());
     fprintf(f, "render hook compiled in:                  %d\n", (int)RD_PED_RENDER_EVENT);
     fprintf(f, "SA-MP: detected automatically (client-side only, local player). MTA:SA does not load .asi plugins.\n");
@@ -4088,7 +4522,7 @@ static void WriteLogHeader() {
 // Drops everything the plugin owns WITHOUT touching any ped (after a game restart / load / at shutdown their memory may be gone).
 static void DropEverything() {
     for (Rag* r : g_rags) DestroyRag(r);
-    g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies(); g_facePins.clear();
+    g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies();
 }
 template <class EV> static void HookShutdown() {
     if constexpr (requires { EV::shutdownRwEvent += DropEverything; }) EV::shutdownRwEvent += DropEverything;
