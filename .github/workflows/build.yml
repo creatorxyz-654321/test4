@@ -1,4 +1,4 @@
-name: Build ASI (RagdollJolt v2.8)
+name: Build ASI (RagdollJolt v2.9)
 
 on:
   workflow_dispatch:
