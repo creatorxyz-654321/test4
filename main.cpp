@@ -164,6 +164,7 @@
   #include "RpAnimBlend.h"
 #endif
 #include <algorithm>
+#include "rd_motion.hpp"      // GTA IV clip playback / retargeting, IK and the upright injury layer
 
 // Flip to 1 ONLY after sdk-scan.txt (from the build) shows Events::pedRenderEvent exists.
 // Needed if RagdollJolt.log says the game overwrites the ragdoll pose every frame.
@@ -218,7 +219,10 @@ struct Cfg {
     float recoverAfter = 5.0f, restSpeed = 0.7f;
     bool  deadStays = true;
     bool  getUp = true, getUpAnim = true;
-    float getUpBlend = 0.9f, getUpMaxWait = 20.0f, getUpClearance = 1.5f;
+    float getUpBlend = 0.45f, getUpMaxWait = 20.0f, getUpClearance = 1.5f, getUpSpeed = 1.0f;
+    // [Reactions] (v4.0)
+    bool  rxEnabled = true, injuredMove = true, rxSlow = true;
+    float rxStrength = 1.0f, flinchDamage = 4.0f, staggerDamage = 12.0f, playerStaggerDamage = 22.0f, heavyDamage = 45.0f, staggerCooldown = 4.0f, stumbleSpeed = 7.0f;
 
     float gravity = 9.81f, friction = 0.8f, restitution = 0.05f;
     float linDamp = 0.08f, angDamp = 0.8f, jointFriction = 0.6f, jointStiffness = 1.0f;
@@ -372,7 +376,18 @@ static void LoadConfig() {
     c.deadStays = B("Recovery", "DeadStayRagdolled", true);
     c.getUp = B("Recovery", "GetUp", true);
     c.getUpAnim = B("Recovery", "GetUpAnimation", true);
-    c.getUpBlend = F("Recovery", "GetUpBlendSeconds", c.getUpBlend);
+    c.getUpBlend = F("Recovery", "RecoveryBlendSeconds", c.getUpBlend);
+    c.getUpSpeed = std::clamp(F("Recovery", "GetUpSpeed", c.getUpSpeed), 0.5f, 2.0f);
+    c.rxEnabled = B("Reactions", "Enabled", true);
+    c.injuredMove = B("Reactions", "InjuredMovement", true);
+    c.rxSlow = B("Reactions", "SlowPlayerWhenLegHurt", true);
+    c.rxStrength = std::clamp(F("Reactions", "Strength", c.rxStrength), 0.0f, 1.5f);
+    c.flinchDamage = F("Reactions", "FlinchMinDamage", c.flinchDamage);
+    c.staggerDamage = F("Reactions", "StaggerDamage", c.staggerDamage);
+    c.playerStaggerDamage = F("Reactions", "PlayerStaggerDamage", c.playerStaggerDamage);
+    c.heavyDamage = F("Reactions", "KnockdownDamage", c.heavyDamage);
+    c.staggerCooldown = F("Reactions", "StaggerCooldownSeconds", c.staggerCooldown);
+    c.stumbleSpeed = F("Reactions", "VehicleStumbleSpeed", c.stumbleSpeed);
     c.getUpMaxWait = F("Recovery", "GetUpMaxWaitSeconds", c.getUpMaxWait);
     c.getUpClearance = F("Recovery", "GetUpClearance", c.getUpClearance);
 
@@ -1464,12 +1479,14 @@ struct Rag {
     int pushes = 0, scriptLogs = 0;           // script pushes seen / logged
     DWORD lastScript = 0;                     // when a script last pushed / moved this ped (ms)
     DWORD scriptTouch = 0;                    // when a script last changed this ped's velocity (processScriptsEvent), 0 = never
-    // get-up (phase 1 = blending out of the ragdoll pose, phase 2 = the get-up clip plays, phase 3 = idle fades in)
-    bool animFaceUp = true, animOn = false;
-    float getupT = 0.0f, getupMax = 6.0f, getupHeading = 0.0f, guBlend = 0.9f;
-    int animRestarts = 0, guFresh = 0;
-    std::vector<jp::Mat44> guFrom, guAnim, guRaw;   // exact ragdoll pose (world) / last pose the game animated (world) / last raw matrices (to spot our own output)
-    std::vector<int> guOrder;                       // node indices, parents first
+    // get-up (phase 1 = ragdoll pose -> first frame of the recovery clip, 2 = the clips play, 3 = hand-over to the game's animation)
+    float getupT = 0.0f, getupHeading = 0.0f, guBlend = 0.45f;
+    std::vector<jp::Mat44> guFrom, guPose, guRaw;   // ragdoll pose (world) / recovery pose of this frame (world) / last raw matrices we wrote
+    rdm::Skel sk; rdm::Calib cal;
+    int guChain[3] = {}, guCount = 0, guSeg = 0; float guSegT = 0.0f, guYaw = 0.0f, guHip = 0.0f, guGround = 0.0f;
+    jp::Vec3 guBase = jp::Vec3::sZero(), guHips = jp::Vec3::sZero();   // hip position at the start of the current clip / this frame
+    // v4.0 reactions
+    float staggerT = 0.0f, visLift = 0.0f;
     bool forceEnd = false, asleep = false;
     float camZ = 0.0f, lastGroundZ = 0.0f; bool camInit = false, haveLastGround = false;   // entity anchor (camera target) filtering
     float deadNoStateT = 0.0f; bool killSent = false, deathLogged = false;      // v2.8 death pipeline
@@ -2051,28 +2068,34 @@ static bool DamagePed(CPed* p, float dmg) {
 static void GroundRescue(Rag& r) {
     if (r.gN <= 0) return;
     jp::BodyInterface& bi = g_phys->GetBodyInterface();
-    float lift = 0.0f;
+    float need[P_COUNT] = {}, worst = 0.0f;
     for (int p = 0; p < P_COUNT; p++) {
-        jp::Vec3 c = bi.GetCenterOfMassPosition(r.body[p]);
-        float gz;
-        if (!SmoothGround(r, c.GetX(), c.GetY(), gz)) continue;
-        if (c.GetZ() >= gz - 0.02f) continue;
-        CVector hit, nrm;
-        if (!Los(CVector(c.GetX(), c.GetY(), c.GetZ() + 0.8f), CVector(c.GetX(), c.GetY(), c.GetZ() - 0.6f), hit, nrm, r.ped)) continue;
-        if (nrm.z < 0.6f) continue;
-        float need = hit.z + PartRad(p) - c.GetZ();
-        if (need > lift) lift = need;
+        // both ends and the middle of every capsule, with its thickness: testing only the centre let a body lie half sunk
+        const jp::Mat44 T = jp::Mat44::sRotationTranslation(bi.GetRotation(r.body[p]), bi.GetCenterOfMassPosition(r.body[p]));
+        const jp::Vec3 A = XfPoint(T, r.localA[p]), B = XfPoint(T, r.localB[p]);
+        const jp::Vec3 pts[3] = { A, (A + B) * 0.5f, B };
+        const float rad = PartRad(p) * 0.85f;
+        for (const jp::Vec3& c : pts) {
+            float gz;
+            if (!SmoothGround(r, c.GetX(), c.GetY(), gz) || c.GetZ() - rad >= gz - 0.03f) continue;
+            CVector hit, nrm;
+            if (!Los(CVector(c.GetX(), c.GetY(), c.GetZ() + 0.8f), CVector(c.GetX(), c.GetY(), c.GetZ() - 0.6f), hit, nrm, r.ped) || nrm.z < 0.6f) continue;
+            need[p] = std::max(need[p], std::min(0.6f, hit.z + rad - c.GetZ()));
+        }
+        if (need[p] < 0.03f) need[p] = 0.0f;
+        worst = std::max(worst, need[p]);
     }
-    if (lift < 0.01f) return;
-    if (lift > 0.6f) lift = 0.6f;
+    if (worst <= 0.0f) return;
+    const bool deep = worst > 0.2f;                                      // deep: the whole body moves as one; shallow: just that part
     for (int p = 0; p < P_COUNT; p++) {
+        const float lift = deep ? worst : need[p];
+        if (lift <= 0.0f) continue;
         jp::Vec3 c = bi.GetCenterOfMassPosition(r.body[p]);
-        bi.SetPositionAndRotation(r.body[p], c + jp::Vec3(0.0f, 0.0f, lift), bi.GetRotation(r.body[p]), jp::EActivation::Activate);
+        bi.SetPosition(r.body[p], c + jp::Vec3(0.0f, 0.0f, lift), jp::EActivation::Activate);
         jp::Vec3 v = bi.GetLinearVelocity(r.body[p]);
         if (v.GetZ() < 0.0f) { v.SetZ(0.0f); bi.SetLinearVelocity(r.body[p], v); }
     }
-    r.hasPrev = false;                                                   // the whole ragdoll moved: no interpolation across the jump
-    Logv("ragdoll was %.2f m under the ground - lifted", lift);
+    if (deep) { r.hasPrev = false; Logv("ragdoll was %.2f m under the ground - lifted", worst); }
 }
 
 // ---- write the simulated pose back into the ped's skeleton ----
@@ -2207,6 +2230,18 @@ static bool WriteBones(Rag& r) {
         wnAll[k] = wn;
     }
     if (cfg.shoulderRig && r.frmOk && r.nodeId.size() == r.W0.size()) ApplyShoulderRig(r, wnAll);
+    if (r.nodeId.size() == r.W0.size()) {
+        float need = 0.0f;
+        for (const rdm::Contact& c : rdm::kContacts) {
+            for (size_t k = 0; k < wnAll.size(); k++) if (r.nodeId[k] == c.tag) {
+                const jp::Vec3 q = wnAll[k].GetTranslation(); float gz;
+                if (SmoothGround(r, q.GetX(), q.GetY(), gz)) { const float d = gz + c.radius * 0.8f - q.GetZ(); if (d < 0.35f) need = std::max(need, d); }
+                break;
+            }
+        }
+        r.visLift = need > r.visLift ? need : r.visLift + (need - r.visLift) * 0.15f;
+        if (r.visLift > 0.002f) rdm::Lift(wnAll, r.visLift);
+    }
     // v2.9 head dismemberment: the game scales bones 5..8 to zero when it removes a head; keep that while we draw the skeleton
     if (cfg.headDismember && !r.headGone && PedHeadRemoved(r.ped)) { r.headGone = true; Log("head removed by the game (headshot) - the head stays removed while the ragdoll draws the skeleton"); }
     const bool headOff = cfg.headDismember && r.headGone && r.nodeId.size() == r.W0.size();
@@ -2731,36 +2766,39 @@ static Rag* StartRagdoll(CPed* ped, float duration, const CVector& velMpsIn) {
 }
 
 // ====================================================================================================================================================
-// GET-UP (v3.0). One small system, no hooks or guards that outlive it.
-//   BEGIN   physics is released. The exact pose on screen is kept (guFrom). The ped is put where the body lies and the get-up clip is started
-//           PAUSED on its first frame at full weight, so the animation system has nothing to blend or fight.
-//   BLEND   every bone goes from the ragdoll pose to the clip's first frame, rotation by rotation down the bone tree (bones cannot stretch). The ped's
-//           heading and position are MEASURED against the clip (spine direction / pelvis) so the body does not turn or slide.
-//   PLAY    the clip plays; other full-body clips are held at zero; the game draws it itself.
-//   IDLE    the idle stance fades in under the end of the clip, then the ped is the game's again.
-// Jaw and brows keep their place on the head; neck and head cannot twist past a human range. Facial animations are never modified.
-// Damage, a car, an explosion or death during any of this puts the ped straight back into a ragdoll, from the pose it is in.
+// GET-UP (v4.0): the GTA IV recovery animations, played by this mod itself (ped.ifp and the game's animation system are not touched).
+//   BEGIN   physics is released, the pose on screen is kept. The entry clip is the one whose first frame looks most like the way the body lies
+//           (on the belly / back / left side / right side), turned to fit it. A ped still on its feet uses a balance-recovery clip.
+//   BLEND   every bone turns from the ragdoll pose into that first frame, down the bone tree (bones cannot stretch).
+//   PLAY    the clips play, retargeted onto the ped's own bone lengths. Every frame the pose is raised until nothing is below the floor.
+//   HAND    the last pose turns into whatever the game is animating, and the ped is the game's again.
+// Face bones keep their healthy local pose (no jaw deformation). Damage, a car or death during any of this puts the ped back into a ragdoll.
 // ====================================================================================================================================================
-static bool GuValid(const jp::Mat44& m) {                                  // finite, not collapsed, roughly orthogonal
-    if (!Finite(m.GetTranslation())) return false;
-    const jp::Vec3 a[3] = { m.GetAxisX(), m.GetAxisY(), m.GetAxisZ() };
-    for (const jp::Vec3& v : a) { if (!Finite(v)) return false; float l = v.Length(); if (l < 0.35f || l > 2.5f) return false; }
-    return std::fabs(a[0].Normalized().Dot(a[1].Normalized())) < 0.35f && std::fabs(a[1].Normalized().Dot(a[2].Normalized())) < 0.35f;
+static int PartOfHit(const Rag& r) { return r.euHitAge < 4.0f ? r.euHitPart : -1; }
+template <class P> static int PedModel(P* p) { if constexpr (requires { (int)p->m_nModelIndex; }) return (int)p->m_nModelIndex; else return -1; }
+static std::unordered_map<int, rdm::Calib> g_calib;      // model -> calibration taken from a healthy standing pose
+static bool IsFaceTag(int t) { return t >= 6 && t <= 8; }
+// calibration for this ped: bone lengths from `pose`, bone-axis offsets and the face from a healthy upright pose of the same model when one is known
+static rdm::Calib CalibFor(CPed* ped, const rdm::Skel& sk, const rdm::Pose& pose) {
+    rdm::Calib c; if (!c.Take(sk, pose)) return c;
+    const int key = PedModel(ped) * 256 + (int)sk.Size();
+    auto it = g_calib.find(key);
+    if (it != g_calib.end() && it->second.c.size() == c.c.size()) {
+        if (!c.upright) c.c = it->second.c;
+        for (size_t k = 0; k < sk.Size(); k++) if (IsFaceTag(sk.id[k])) c.local[k] = it->second.local[k];
+    } else if (c.upright) g_calib[key] = c;
+    return c;
 }
-static jp::Mat44 GuMix(const jp::Mat44& a, const jp::Mat44& b, float s) {   // rigid interpolation
-    jp::Quat qa = OrthoQuat(a), qb = OrthoQuat(b);
-    if (qa.Dot(qb) < 0.0f) qb = -qb;
-    return jp::Mat44::sRotationTranslation(qa.SLERP(qb, s).Normalized(), a.GetTranslation() * (1.0f - s) + b.GetTranslation() * s);
-}
-static jp::Mat44 GuLimit(const jp::Mat44& rest, const jp::Mat44& want, float maxAng) {   // `want`, at most maxAng away from `rest`
-    jp::Quat q0 = OrthoQuat(rest), q1 = OrthoQuat(want);
-    float d = std::min(1.0f, std::fabs(q0.Dot(q1))), ang = 2.0f * std::acos(d);
-    if (ang <= maxAng) return want;
-    if (q0.Dot(q1) < 0.0f) q1 = -q1;
-    return jp::Mat44::sRotationTranslation(q0.SLERP(q1, maxAng / ang).Normalized(), want.GetTranslation());
-}
-static int GuIndex(const Rag& r, int id) { for (size_t k = 0; k < r.nodeId.size(); k++) if (r.nodeId[k] == id) return (int)k; return -1; }
-
+// floor height under a point, from the game's own collision (never a wall face, never a roof far above the body)
+struct GuFloor {
+    CPed* ped; float ref;
+    bool operator()(const jp::Vec3& p, float& z) const {
+        CVector hit, nrm;
+        if (!Los(CVector(p.GetX(), p.GetY(), ref + 0.7f), CVector(p.GetX(), p.GetY(), ref - 1.6f), hit, nrm, ped) || nrm.z < 0.5f) return false;
+        z = hit.z; return true;
+    }
+};
+static float HeadingOf(const rdm::SegPose& p) { const jp::Vec3 f = jp::Vec3(0, 0, 1).Cross(p.side[rdm::CHEST]); return std::atan2(-f.GetX(), f.GetY()); }
 // place a living ped upright where the body lies (GetUp = 0, Ragdoll_SnapRecover, shutdown)
 static void GuPlacePed(Rag& r, float heading) {
     jp::Vec3 pel = g_phys->GetBodyInterface().GetCenterOfMassPosition(r.body[P_PELVIS]);
@@ -2781,190 +2819,166 @@ static bool GuHasRoom(Rag& r) {                                             // n
     }
     return blocked < 3;
 }
+// the recovery pose for the current time, standing on the floor
+static void GuEvaluate(Rag& r, float dt, bool first) {
+    const int clip = r.guChain[r.guSeg];
+    const float t = r.guSegT;
+    rdm::SegPose sp = rdm::Yawed(rdm::Sample(clip, t, false), r.guYaw);
+    if (r.guSeg > 0 && t < 0.2f) {                                            // cross-fade from the end of the previous clip
+        const rdm::SegPose a = rdm::Yawed(rdm::Sample(r.guChain[r.guSeg - 1], 1.0e3f, false), r.guYaw);
+        const float w = rdm::Ease(t / 0.2f);
+        for (int g = 0; g < rdm::SEG_COUNT; g++) { sp.dir[g] = rdm::Unit(a.dir[g] * (1 - w) + sp.dir[g] * w, sp.dir[g]); sp.side[g] = rdm::Unit(a.side[g] * (1 - w) + sp.side[g] * w, sp.side[g]); }
+    }
+    jp::Vec3 hips = r.guBase + jp::Vec3(sp.root.GetX(), sp.root.GetY(), 0.0f);
+    if (!first) {                                                             // the clip's travel must not carry the body through a wall
+        CVector hit, nrm;
+        const CVector a(r.guHips.GetX(), r.guHips.GetY(), r.guGround + 0.55f), b(hips.GetX(), hips.GetY(), r.guGround + 0.55f);
+        if ((hips - r.guHips).LengthSq() > 1e-4f && LosAll(a, b, hit, nrm, r.ped) && std::fabs(nrm.z) < 0.6f) { r.guBase -= jp::Vec3(hips.GetX() - r.guHips.GetX(), hips.GetY() - r.guHips.GetY(), 0.0f); hips = jp::Vec3(r.guHips.GetX(), r.guHips.GetY(), 0.0f); }
+    }
+    hips.SetZ(0.0f);
+    rdm::Solve(r.sk, r.cal, sp, hips, r.guPose);
+    GuFloor floor{ r.ped, r.guGround };
+    float need = rdm::Penetration(r.sk, r.guPose, floor);
+    if (need < -999.0f) need = r.guHip;                                       // no floor found this frame
+    // up at once (nothing may sink), down gently (a kerb or a step under one hand must not make the body drop)
+    r.guHip = first ? need : std::max(need, r.guHip - 1.2f * dt);
+    rdm::Lift(r.guPose, r.guHip);
+    r.guHips = jp::Vec3(hips.GetX(), hips.GetY(), r.guHip);
+    float z; if (floor(r.guHips, z)) r.guGround = z;
+}
 static bool GuBegin(Rag& r) {
     RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
-    if (!clump || r.lastWorld.empty() || r.lastWorld.size() != r.W0.size()) return false;
-    jp::BodyInterface& bi = g_phys->GetBodyInterface();
-    auto C = [&](int p) { return bi.GetCenterOfMassPosition(r.body[p]); };
-    const jp::Vec3 pel = C(P_PELVIS), spine = C(P_HEAD) - pel;
-    if (!Finite(pel) || !Finite(spine) || spine.Length() < 0.05f) return false;
-    // which way does the chest point? (left - right) x spine; near the side the pelvis breaks the tie
-    jp::Vec3 fC = (C(P_UARM_L) - C(P_UARM_R)).Cross(spine) * r.frontSign, fP = (C(P_THIGH_L) - C(P_THIGH_R)).Cross(spine) * r.frontSign;
-    float zC = fC.Length() > 1e-3f ? fC.Normalized().GetZ() : 0.0f, zP = fP.Length() > 1e-3f ? fP.Normalized().GetZ() : 0.0f;
-    float score = std::fabs(zC) > 0.15f ? zC : zP;
-    const bool faceUp = score > 0.0f, lying = spine.Normalized().GetZ() < 0.6f;
-    jp::Vec3 dir = lying ? (faceUp ? -spine : spine) : fC;                  // first guess only; GuRender corrects it against the clip itself
-    float hl = std::sqrt(dir.GetX() * dir.GetX() + dir.GetY() * dir.GetY());
-    const float heading = hl > 0.05f ? std::atan2(-dir.GetX(), dir.GetY()) : r.heading;
-
-    r.guFrom = r.lastWorld; r.guAnim.clear();
+    if (!clump || !r.hierOk || r.lastWorld.empty() || r.lastWorld.size() != r.W0.size()) return false;
+    if (!r.sk.Init(r.nodeId, r.nodeParent) || r.sk.Size() != r.W0.size()) { Log("get-up: this skeleton lacks bones the recovery clips need - snap recovery"); return false; }
+    r.cal = CalibFor(r.ped, r.sk, r.W0);
+    if (!r.cal.ok) return false;
+    r.guFrom = r.lastWorld; r.guPose = r.guFrom;
     if (!ReadSkeleton(clump, r.guRaw)) r.guRaw.clear();                      // these are OUR matrices: not an animation pose
-    GuPlacePed(r, heading);
+
+    const rdm::SegPose body = rdm::Measure(r.sk, r.guFrom);
+    const float health = std::min(1.0f, std::max(0.0f, r.ped->m_fHealth / 100.0f));
+    const bool upright = body.dir[rdm::CHEST].GetZ() > 0.7f && body.dir[rdm::THL].GetZ() + body.dir[rdm::THR].GetZ() < -0.9f;
+    const jp::Vec3 mid = (r.guFrom[r.sk.Find(41)].GetTranslation() + r.guFrom[r.sk.Find(51)].GetTranslation()) * 0.5f;
+    r.guCount = 0; float yaw = 0.0f, cost = 0.0f;
+    if (cfg.getUpAnim && upright) {
+        const int part = PartOfHit(r);
+        r.guChain[r.guCount++] = (part == P_CHEST || part == P_PELVIS) ? rdanim::TRANS_RECOVER_ABDOMEN : rdanim::TRANS_RECOVER_BALANCE;
+        cost = rdm::Match(rdm::Sample(r.guChain[0], 0.0f, false), body, yaw);
+    } else if (cfg.getUpAnim) {
+        static const int entries[] = { rdanim::GETUP_FRONT_GET_UP_NORMAL, rdanim::GETUP_BACK_GET_UP_NORMAL, rdanim::TRANS_INJ_FRONT_TO_DEFAULT,
+                                       rdanim::TRANS_INJ_LSIDE_TO_DEFAULT, rdanim::TRANS_INJ_RSIDE_TO_DEFAULT, rdanim::TRANS_BACK_INJ_BACK_TO_DEFAULT };
+        int best = entries[0]; cost = 1.0e9f;
+        for (int e : entries) { float y; const float c = rdm::Match(rdm::Sample(e, 0.0f, false), body, y); if (c < cost) { cost = c; best = e; yaw = y; } }
+        const bool back = best == rdanim::GETUP_BACK_GET_UP_NORMAL || best == rdanim::TRANS_BACK_INJ_BACK_TO_DEFAULT;
+        const bool other = ((GetTickCount() >> 4) & 1u) != 0;                 // variety
+        int up;
+        if (health < 0.35f) up = back ? rdanim::GETUP_BACK_GET_UP_SLOW : rdanim::GETUP_FRONT_GET_UP_INJURED;
+        else if (health < 0.7f) up = back ? (other ? rdanim::GETUP_BACK_GET_UP_SLOW : rdanim::GETUP_BACK_GET_UP_NORMAL) : (other ? rdanim::GETUP_FRONT_GET_UP_SLOW : rdanim::GETUP_FRONT_GET_UP_NORMAL);
+        else up = back ? (other ? rdanim::GETUP_BACK_GET_UP_FAST : rdanim::GETUP_BACK_GET_UP_NORMAL) : (other ? rdanim::GETUP_FRONT_GET_UP_FAST : rdanim::GETUP_FRONT_GET_UP_NORMAL);
+        if (best != rdanim::GETUP_FRONT_GET_UP_NORMAL && best != rdanim::GETUP_BACK_GET_UP_NORMAL) r.guChain[r.guCount++] = best;
+        r.guChain[r.guCount++] = up;
+    }
+    r.guYaw = yaw; r.guSeg = 0; r.guSegT = 0.0f;
+    r.guBase = jp::Vec3(mid.GetX(), mid.GetY(), 0.0f); r.guHips = mid;
+    float gz = mid.GetZ() - 0.2f;
+    { GuFloor f{ r.ped, mid.GetZ() }; float z; if (f(mid, z)) gz = z; }
+    r.guGround = gz;
+    // the heading the ped will have at the END, so that the game's idle pose lines up with the last frame of the clip
+    const float heading = r.guCount ? HeadingOf(rdm::Yawed(rdm::Sample(r.guChain[r.guCount - 1], 1.0e3f, false), yaw)) : HeadingOf(body);
+    if (r.guCount) GuEvaluate(r, 0.0f, true);
+
+    SetPedPos(r.ped, CVector(mid.GetX(), mid.GetY(), gz + 1.0f));             // ped origin is ~1 m above the ground
+    SetPedHeading(r.ped, heading);
+    SetPedVel(r.ped, CVector(0, 0, 0));
     ReleasePhysics(&r);
     SetPedCollision(r.ped, r.savedCollision);
     if (r.physTouched) { SetPedPhysFlags(r.ped, r.savedPhys); r.physTouched = false; }
     LockPedHierarchy(r.ped, false);
-
-    r.animOn = false;
 #if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-    if (cfg.getUpAnim && lying) {
-        const std::string& name = faceUp ? cfg.getUpNameUp : cfg.getUpNameDown;
-        // started | translate X | translate Y: the clip's root movement moves the ped, so there is no snap when it ends
-        if (AnimPlay<CAnimManager>((void*)clump, name.c_str(), 0x1 | 0x40 | 0x80, 1000.0f))
-            if (RdAssoc* g = FindAssoc(clump, name.c_str())) {
-                AssocRewind(g); AssocPause(g, true); AssocSetBlend(g, 1.0f); AssocSetDelta(g, 0.0f);
-                AnimSuppressOthers((RpClump*)clump, g); r.animOn = true;
-            }
-    }
+    AnimIdle<CAnimManager>((void*)clump, 1000.0f);                           // what the game animates underneath is the idle stance
 #endif
-    r.animFaceUp = faceUp;
-    r.phase = 1; r.asleep = false;
-    r.getupT = 0.0f; r.getupMax = 7.0f; r.animRestarts = 0; r.guFresh = 0; r.getupHeading = heading;
-    r.guBlend = std::max(0.3f, cfg.getUpBlend);
-    // parents first
-    const size_t n = r.guFrom.size();
-    r.guOrder.clear();
-    if (r.nodeParent.size() == n) {
-        std::vector<char> done(n, 0);
-        for (int pass = 0; pass < 12 && r.guOrder.size() < n; pass++)
-            for (size_t k = 0; k < n; k++) { int p = r.nodeParent[k]; if (!done[k] && (p < 0 || done[p])) { done[k] = 1; r.guOrder.push_back((int)k); } }
-        if (r.guOrder.size() != n) r.guOrder.clear();
-    }
-    Log("get-up: %s (%+.2f), %s, clip %s", faceUp ? "face-up" : "face-down", score, lying ? "lying" : "upright", r.animOn ? "yes" : "no (blend into the current animation)");
+    r.phase = r.guCount ? 1 : 3; r.asleep = false;
+    r.getupT = 0.0f; r.getupHeading = heading;
+    r.guBlend = std::max(0.2f, upright ? std::min(cfg.getUpBlend, 0.3f) : cfg.getUpBlend);
+    Log("get-up: entry clip %d, %d clip(s), pose difference %.2f, %s", r.guCount ? r.guChain[0] : -1, r.guCount, cost, upright ? "on its feet" : "on the ground");
     return true;
 }
-// runs right before the ped is drawn while phase != 0
+// runs right before the ped is drawn while phase != 0 (may run more than once per frame)
 static void GuRender(Rag& r) {
     RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
     const size_t n = r.guFrom.size();
-    if (!clump || !n) return;
-    static std::vector<jp::Mat44> cur, out, raw;
+    if (!clump || !n || r.guPose.size() != n) return;
+    static rdm::Pose cur, out, raw, live;
     if (!ReadSkeleton(clump, cur) || cur.size() != n) return;
     jp::Mat44 pm = jp::Mat44::sIdentity();
     if (r.objectSpace && !PedMatrix(r.ped, pm)) return;
-    // Did the game animate the skeleton since we last wrote it? If not, these matrices are our own output and must not be blended again.
-    bool fresh = r.guRaw.size() != n;
-    for (size_t k = 0; !fresh && k < n; k++) fresh = (cur[k].GetTranslation() - r.guRaw[k].GetTranslation()).LengthSq() > 1e-10f || (cur[k].GetAxisY() - r.guRaw[k].GetAxisY()).LengthSq() > 1e-10f;
-    const bool tree = r.guOrder.size() == n;
-    if (fresh) {
-        r.guAnim.resize(n);
-        for (size_t k = 0; k < n; k++) r.guAnim[k] = r.objectSpace ? pm * cur[k] : cur[k];
-        for (size_t i = 0; i < n; i++) {                                     // a broken matrix is rebuilt from its parent and the rest offset
-            const size_t k = tree ? (size_t)r.guOrder[i] : i;
-            if (GuValid(r.guAnim[k])) continue;
-            const int p = tree ? r.nodeParent[k] : -1;
-            r.guAnim[k] = p >= 0 ? r.guAnim[p] * (r.W0[p].Inversed() * r.W0[k]) : r.guFrom[k];
+    if (r.phase == 1) {
+        const float t = std::min(1.0f, r.getupT / r.guBlend);
+        const float w = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);         // smootherstep: no jerk at either end
+        rdm::Blend(r.sk, r.guFrom, r.guPose, [w](int) { return w; }, out);
+        rdm::Lift(out, std::max(0.0f, std::min(0.3f, rdm::Penetration(r.sk, out, GuFloor{ r.ped, r.guGround }, 0.0f))));
+    } else if (r.phase == 2) out = r.guPose;
+    else {
+        // only a freshly animated skeleton may be blended: otherwise these are our own matrices of a previous call
+        bool fresh = r.guRaw.size() != n;
+        for (size_t k = 0; !fresh && k < n; k++) fresh = (cur[k].GetTranslation() - r.guRaw[k].GetTranslation()).LengthSq() > 1e-10f || (cur[k].GetAxisY() - r.guRaw[k].GetAxisY()).LengthSq() > 1e-10f;
+        if (!fresh) return;
+        live.resize(n);
+        for (size_t k = 0; k < n; k++) live[k] = r.objectSpace ? pm * cur[k] : cur[k];
+        for (size_t k = 0; k < n; k++) {                                      // never blend into a collapsed matrix or a gaping jaw
+            const int p = r.sk.parent[k];
+            if (p < 0) continue;
+            const jp::Mat44 l = live[p].Inversed() * live[k], rest = r.cal.local[k];
+            const bool broken = !Finite(l.GetTranslation()) || (l.GetTranslation() - rest.GetTranslation()).Length() > 0.25f;
+            const bool jaw = IsFaceTag(r.sk.id[k]) && std::fabs(rdm::Rot(l).Dot(rdm::Rot(rest))) < 0.985f;
+            if (broken || jaw) live[k] = live[p] * rest;
         }
+        const float w = rdm::Ease(r.getupT / 0.35f);
+        rdm::Blend(r.sk, r.guPose, live, [w](int) { return w; }, out);
     }
-    const bool haveAnim = r.guAnim.size() == n;
-    // turn and move the ped so the clip's first frame lies along the body (measured, so no assumption about how a clip is authored)
-    if (fresh && haveAnim && r.phase == 1 && r.animOn && r.guFresh < 3) {
-        r.guFresh++;
-        const int ip = GuIndex(r, 2), ic = GuIndex(r, 5);
-        if (ip >= 0 && ic >= 0) {
-            jp::Vec3 a = r.guAnim[ic].GetTranslation() - r.guAnim[ip].GetTranslation(), b = r.guFrom[ic].GetTranslation() - r.guFrom[ip].GetTranslation();
-            float yaw = 0.0f;
-            if (a.GetX() * a.GetX() + a.GetY() * a.GetY() > 0.02f && b.GetX() * b.GetX() + b.GetY() * b.GetY() > 0.02f)
-                yaw = std::atan2(a.GetX() * b.GetY() - a.GetY() * b.GetX(), a.GetX() * b.GetX() + a.GetY() * b.GetY());
-            const jp::Vec3 origin = ToJ(PedPos(r.ped)), pa = r.guAnim[ip].GetTranslation(), pb = r.guFrom[ip].GetTranslation();
-            const jp::Mat44 Rz = jp::Mat44::sRotation(jp::Vec3(0, 0, 1), yaw);
-            const jp::Vec3 turned = origin + Rz.Multiply3x3(pa - origin);
-            const jp::Vec3 shift(pb.GetX() - turned.GetX(), pb.GetY() - turned.GetY(), 0.0f);
-            if (Finite(shift) && shift.Length() < 2.0f && std::isfinite(yaw)) {
-                r.getupHeading += yaw;
-                SetPedHeading(r.ped, r.getupHeading);
-                SetPedPos(r.ped, ToC(origin + shift));
-                const jp::Mat44 M = jp::Mat44::sTranslation(origin + shift) * Rz * jp::Mat44::sTranslation(-origin);
-                for (auto& m : r.guAnim) m = M * m;
-                if (r.objectSpace) PedMatrix(r.ped, pm);
-            }
-        }
-    }
-    const float t = std::min(1.0f, r.getupT / r.guBlend);
-    const float s = r.phase == 1 ? t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f) : 1.0f;     // smootherstep: no jerk at either end
-    if (r.phase != 1 && !fresh) return;
-    out = r.guFrom;
-    bool changed = r.phase == 1;
-    if (haveAnim) for (size_t i = 0; i < n; i++) {
-        const size_t k = tree ? (size_t)r.guOrder[i] : i;
-        const int p = tree ? r.nodeParent[k] : -1;
-        if (p < 0) { out[k] = r.phase == 1 ? GuMix(r.guFrom[k], r.guAnim[k], s) : r.guAnim[k]; continue; }
-        const jp::Mat44 from = r.guFrom[p].Inversed() * r.guFrom[k], rest = r.W0[p].Inversed() * r.W0[k];
-        jp::Mat44 to = r.guAnim[p].Inversed() * r.guAnim[k];
-        const int id = r.nodeId.size() == n ? r.nodeId[k] : -1;
-        const jp::Mat44 before = to;
-        if ((to.GetTranslation() - rest.GetTranslation()).Length() > 0.25f) to.SetTranslation(rest.GetTranslation());
-        if (id == 6 || id == 7) { if ((to.GetTranslation() - rest.GetTranslation()).Length() > 0.04f) to.SetTranslation(rest.GetTranslation()); to = GuLimit(rest, to, 0.6f); }    // jaw / brows
-        else if (id == 5 || id == 8) to = GuLimit(rest, to, 1.1f);                                                                            // neck / head
-        if (r.phase != 1 && (to.GetTranslation() - before.GetTranslation()).LengthSq() + (to.GetAxisY() - before.GetAxisY()).LengthSq() > 1e-6f) changed = true;
-        out[k] = out[p] * (r.phase == 1 ? GuMix(from, to, s) : to);
-    }
-    if (!changed) { r.guRaw = cur; return; }                                 // the game's pose is fine as it is
     raw.resize(n);
     const jp::Mat44 pmInv = r.objectSpace ? pm.Inversed() : jp::Mat44::sIdentity();
-    for (size_t k = 0; k < n; k++) {
-        if (!GuValid(out[k])) out[k] = haveAnim ? r.guAnim[k] : r.guFrom[k];
-        raw[k] = r.objectSpace ? pmInv * out[k] : out[k];
-    }
+    for (size_t k = 0; k < n; k++) raw[k] = r.objectSpace ? pmInv * out[k] : out[k];
     WriteSkeleton(clump, raw);
     r.guRaw = raw;
 }
 // per frame while phase != 0. true = finished
 static bool GuUpdate(Rag& r, float dt) {
     r.getupT += dt;
-    RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
-#if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-    const char* name = (r.animFaceUp ? cfg.getUpNameUp : cfg.getUpNameDown).c_str();
-    RdAssoc* g = r.animOn ? FindAssoc(clump, name) : nullptr;
-    if (r.animOn && r.phase < 3 && !g && r.animRestarts < 3) {               // the ped's AI replaced the clip before it had played: start it again
-        r.animRestarts++;
-        if (AnimPlay<CAnimManager>((void*)clump, name, 0x1 | 0x40 | 0x80, 1000.0f)) g = FindAssoc(clump, name);
-        if (g) { AssocSetBlend(g, 1.0f); AssocPause(g, r.phase == 1); }
-    }
-#endif
     if (r.phase < 3) SetPedVel(r.ped, CVector(0, 0, 0));
     SetPedHeading(r.ped, r.getupHeading);
+    if (r.phase == 3) return r.getupT >= 0.35f;
     if (r.phase == 1) {
-#if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-        if (g) { AssocSetBlend(g, 1.0f); AssocSetDelta(g, 0.0f); AnimSuppressOthers(clump, g); }
-#endif
-        if (r.getupT < r.guBlend) return false;
-        if (!r.animOn) return true;
-        r.phase = 2;
-#if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-        if (g) AssocPause(g, false);
-#endif
-        return false;
+        if (r.getupT >= r.guBlend) { r.phase = 2; r.getupT = 0.0f; }
+    } else {
+        r.guSegT += dt * cfg.getUpSpeed;
+        const float len = rdanim::kClips[r.guChain[r.guSeg]].duration;
+        if (r.guSegT >= len) {
+            if (r.guSeg + 1 < r.guCount) {
+                const rdm::SegPose end = rdm::Yawed(rdm::Sample(r.guChain[r.guSeg], len, false), r.guYaw);
+                r.guBase += jp::Vec3(end.root.GetX(), end.root.GetY(), 0.0f);
+                r.guSeg++; r.guSegT = 0.0f;
+            } else { r.guSegT = len; GuEvaluate(r, dt, false); r.phase = 3; r.getupT = 0.0f; return false; }
+        }
     }
-#if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-    if (r.phase == 2) {
-        const float total = g ? AssocTotal(g) : 0.0f, at = g ? AssocTime(g) : 0.0f;
-        const bool ending = !g || (total > 0.0f && at >= total - 0.3f) || r.getupT > r.getupMax - 1.0f;
-        if (!ending) { AssocSetBlend(g, 1.0f); AssocSetDelta(g, 0.0f); AssocPause(g, false); AnimSuppressOthers(clump, g); return false; }
-        AnimIdle<CAnimManager>((void*)clump, 4.0f);
-        if (g) AssocSetDelta(g, -4.0f);
-        r.phase = 3; r.getupMax = r.getupT + 0.35f;
-        return false;
-    }
-#endif
-    return r.getupT >= r.getupMax;
+    GuEvaluate(r, dt, false);
+    // the ped (and so the camera) stays with the body
+    SetPedPos(r.ped, CVector(r.guHips.GetX(), r.guHips.GetY(), r.guGround + 1.0f));
+    return false;
 }
-// leaving a get-up before the clip has finished: it must not stay behind paused at full weight (the ped would be stuck lying down)
-static void GuAbort(Rag& r) {
-    if (r.phase != 1 && r.phase != 2) return;
-#if RD_HAS_ANIMMGR && RD_GETUP_ANIM
-    RpClump* clump = (RpClump*)PedClumpPtr(r.ped);
-    if (!r.animOn || !clump || clump != r.clump) return;
-    if (RdAssoc* g = FindAssoc(clump, (r.animFaceUp ? cfg.getUpNameUp : cfg.getUpNameDown).c_str())) {
-        AssocPause(g, false); AssocSetDelta(g, -1000.0f);
-        if (r.ped->m_fHealth > 0.0f) AnimIdle<CAnimManager>((void*)clump, 8.0f);
-    }
-#endif
+// write the pose that is on screen into the skeleton and hold it, so that a new ragdoll can be built from it
+static void GuHoldPose(CPed* ped, const rdm::Pose& world, bool objectSpace) {
+    RpClump* clump = (RpClump*)PedClumpPtr(ped);
+    jp::Mat44 pm;
+    if (!clump || world.empty() || !PedMatrix(ped, pm)) return;
+    rdm::Pose raw(world.size());
+    const jp::Mat44 inv = pm.Inversed();
+    for (size_t k = 0; k < world.size(); k++) raw[k] = objectSpace ? inv * world[k] : world[k];
+    if (WriteSkeleton(clump, raw)) LockPedHierarchy(ped, true);
 }
 // give the ped back: everything this mod changed is restored
 static void RestorePed(Rag& r) {
     if (!r.ped) return;
-    GuAbort(r);
     SetPedCollision(r.ped, r.savedCollision);
     if (r.physTouched) { SetPedPhysFlags(r.ped, r.savedPhys); r.physTouched = false; }
     LockPedHierarchy(r.ped, false);                                          // never leave the skeleton frozen (the game sets its own lock where it needs one)
@@ -3250,6 +3264,19 @@ static void ReleaseMotors(Rag& r);
 //   * vehicle brace: a vehicle on a collision course (or touching) -> head turned away, knees bent, arms out to fend it off / over the head on contact
 //   * wall catch: a stagger towards a wall puts the hands on the wall
 //   * muscle tone: a badly hurt body has weaker muscles (health scales the controllers' authority)
+// the point of the nearest vehicle's body that a hand at `from` can touch; false when none is within `reach`
+static bool VehicleSurface(const jp::Vec3& from, float reach, jp::Vec3& out, float& speed) {
+    float best = reach; bool found = false;
+    for (const VehInfo& vi : Vehicles()) {
+        const jp::Vec3 ax[3] = { vi.m.GetAxisX(), vi.m.GetAxisY(), vi.m.GetAxisZ() };
+        const jp::Vec3 d = from - vi.m.GetTranslation();
+        jp::Vec3 q = vi.m.GetTranslation();
+        for (int k = 0; k < 3; k++) q += ax[k] * std::clamp(d.Dot(ax[k]), vi.ctr[k] - vi.half[k], vi.ctr[k] + vi.half[k]);
+        const float dist = (q - from).Length();
+        if (dist < best && dist > 0.02f) { best = dist; out = q; speed = vi.vel.Length(); found = true; }
+    }
+    return found;
+}
 static void NoteHit(Rag& r, int part, const jp::Vec3& worldPt, const jp::Vec3& dir, float sev) {
     if (part < 0 || part >= P_COUNT || !Finite(worldPt) || !Finite(dir)) return;
     r.euHitPart = part; r.euHitLocal = XfPoint(r.curT[part].Inversed(), worldPt); r.euHitDir = NormOr(dir, jp::Vec3(0, 0, 0));
@@ -3312,8 +3339,19 @@ static void AddReactions(Rag& r, ActPlan& P, const RState& S, float dt) {
             if (!torso && !head && r.euHitAge < 0.25f) AddGoal(P, hp, S.q[hp].RotateAxisY(), w * 0.5f);
         }
     }
-    // ---- 2. vehicle brace ----
-    if (r.euCarT < 0.9f && cfg.euVehicleBrace > 0.0f) {
+    // ---- 2a. hands on the vehicle: whoever is still more or less upright next to a car plants the palms on it to stay up ----
+    bool onCar = false;
+    if (cfg.euVehicleBrace > 0.0f && S.tilt < 1.1f && !r.dead) {
+        for (int side = 0; side < 2; side++) {
+            jp::Vec3 pt; float spd = 0.0f;
+            const jp::Vec3 sh = shoulderOf(side);
+            if (!VehicleSurface(sh - up * 0.2f, 0.85f, pt, spd) || spd > std::max(8.0f, cfg.stumbleSpeed + 1.0f)) continue;
+            reach(side, pt + up * 0.03f, std::min(1.0f, std::max(k, 0.6f) * cfg.euVehicleBrace));
+            onCar = true;
+        }
+    }
+    // ---- 2b. vehicle brace ----
+    if (!onCar && r.euCarT < 0.9f && cfg.euVehicleBrace > 0.0f) {
         const float w = std::min(1.0f, k * SmoothBetween(0.9f - r.euCarT, 0.0f, 0.5f) * cfg.euVehicleBrace);
         const jp::Vec3 cd = r.euCarDir;                                                                  // horizontal, from the body towards the vehicle
         if (w > 0.03f && cd.LengthSq() > 0.1f) {
@@ -3407,6 +3445,11 @@ static void PlanActiveInner(Rag& r, float dt) {
         gs += jp::Vec3(sp.GetX(), sp.GetY(), 0.0f); ng++;
     }
     if (ng > 0) sc = gs / (float)ng;
+    r.staggerT = std::max(0.0f, r.staggerT - dt);
+    if (r.staggerT > 0.0f && cfg.rxStrength > 0.0f) {                         // drunk: the point the body balances over wanders, so it sways and steps
+        const float t = r.age, a = 0.11f * cfg.rxStrength * std::min(1.0f, r.staggerT / 1.2f);
+        sc += jp::Vec3(std::sin(t * 4.3f) + 0.5f * std::sin(t * 7.1f + 1.3f), std::sin(t * 3.4f + 2.1f), 0.0f) * a;
+    }
     float comH = std::max(0.5f, com.GetZ() - gz);
     float w0 = std::sqrt(cfg.gravity / comH);
     jp::Vec3 cp = jp::Vec3(com.GetX() + cvel.GetX() / w0, com.GetY() + cvel.GetY() / w0, 0.0f);       // capture point
@@ -3460,6 +3503,10 @@ static void PlanActiveInner(Rag& r, float dt) {
         P.on = true;
         // head + neck: stay level in the world, follow the chest only a little (head stabilisation)
         AddGoal(P, P_HEAD, up * 0.6f + chestAx * 0.4f, 0.7f * auth);
+        if (r.staggerT > 0.0f) {
+            const float t = r.age, a = 0.22f * cfg.rxStrength * std::min(1.0f, r.staggerT / 1.2f);
+            AddGoal(P, P_CHEST, NormOr(up + lat * (a * std::sin(t * 3.7f)) + fwd * (a * std::sin(t * 2.6f + 1.0f)), up), 0.6f * auth);
+        }
         // spine: the pelvis and chest stay on one line (straight spine) and come up toward vertical when balanced
         AddGoal(P, P_CHEST, pelvisAx * 0.5f + chestAx * 0.5f, 0.25f * auth);
         relaxArms(0.25f * auth);
@@ -3942,7 +3989,11 @@ static bool PostStep(size_t index, float dt) {
 }
 
 // ===================== triggers / main loop =====================
-struct PedMem { CVector vel; float health = 100.0f; bool wasAlive = true; bool init = false; DWORD vehUntil = 0, nextNearLog = 0; int deathRetry = 0;
+static void MakeStagger(Rag& r);
+static bool ReactToHit(CPed* p, bool isPlayer, const CVector& v, float drop);
+static void InjuryTick(CPed* p, bool isPlayer, float dt);
+static void InjuryInput();
+struct PedMem { CVector vel; float health = 100.0f, armour = 0.0f; bool wasAlive = true; bool init = false; DWORD vehUntil = 0, nextNearLog = 0; int deathRetry = 0;
                 std::string pendingAnim; int animRetry = 0; bool immuneLogged = false;      // animation trigger waiting for a usable skeleton / immunity note
                 DWORD scriptUntil = 0; int constFrames = 0;       // scriptUntil: a script changed this ped's velocity recently
                 DWORD pedHitUntil = 0;                            // v2.9: a ragdolling ped just knocked this one down - not again for a moment
@@ -3999,6 +4050,7 @@ static void BlockMeleeWhileRagdoll() {
 }
 static void ScriptsBefore() {
     BlockMeleeWhileRagdoll();
+    InjuryInput();
     g_preScript.clear();
     if (g_failed || !cfg.enabled || !g_phys || (g_rags.empty() && !cfg.onFall)) return;
     static std::vector<CPed*> peds; peds.clear();
@@ -4089,7 +4141,9 @@ static bool VehicleHit(CPed* p, const CVector& pedVel, CVector& outVel) {
         jp::Vec3 lc = local - vi.ctr;
         if (std::fabs(lc.GetX()) > vi.half.GetX() + 0.45f || std::fabs(lc.GetY()) > vi.half.GetY() + 0.45f || std::fabs(lc.GetZ()) > vi.half.GetZ() + 0.9f) continue;
         if ((vi.vel - pv).Length() < cfg.vehicleHitSpeed) continue;
-        jp::Vec3 v = vi.vel * (cfg.vehicleHitTransfer * cfg.fVehicle) + jp::Vec3(0, 0, std::min(7.0f, 2.0f + 0.2f * vi.vel.Length()));     // thrown up as well as along
+        const bool slow = cfg.rxEnabled && (vi.vel - pv).Length() < cfg.stumbleSpeed;
+        jp::Vec3 v = slow ? vi.vel * 0.45f
+                          : vi.vel * (cfg.vehicleHitTransfer * cfg.fVehicle) + jp::Vec3(0, 0, std::min(7.0f, 2.0f + 0.2f * vi.vel.Length()));     // thrown up as well as along
         outVel = CVector(v.GetX(), v.GetY(), v.GetZ());
         return true;
     }
@@ -4757,6 +4811,175 @@ static void ExplosionTick(const std::vector<CPed*>& peds, CPed* player, const CV
 
 static void EndAll(bool recover) { while (!g_rags.empty()) FinishRag(g_rags.size() - 1, recover); }
 
+// ===================== v4.0: hit reactions and injured movement of peds that are still on their feet =====================
+struct Upr {
+    rdm::Injury inj; rdm::Pose raw;                      // raw = the matrices we wrote last (never apply twice to the same ones)
+    jp::Vec3 last = jp::Vec3::sZero(); bool haveLast = false; float speed = 0.0f, health = 100.0f, pending = 0.0f; DWORD staggerCd = 0; bool player = false;
+};
+static std::unordered_map<CPed*, Upr> g_upr;
+static void MakeStagger(Rag& r) {                        // on its feet and fighting for balance
+    r.activeT = std::max(r.activeT, cfg.arSeconds); r.suppress = 0.0f; r.staggerT = 2.6f; r.sinceHit = 0.0f;
+}
+// the ped's skeleton as a world-space pose; false when it cannot be read or is not a ped skeleton
+static bool UprightRead(CPed* p, rdm::Skel& sk, rdm::Pose& world, rdm::Pose& raw, bool& objectSpace) {
+    RpClump* clump = (RpClump*)PedClumpPtr(p);
+    jp::Mat44 pm;
+    std::vector<int> ids, par;
+    if (!clump || !ReadSkeleton(clump, raw) || raw.size() < 24 || !PedMatrix(p, pm) || !ReadNodeIds(clump, ids, par) || ids.size() != raw.size()) return false;
+    par.assign(ids.size(), -1);
+    for (size_t k = 0; k < ids.size(); k++) if (ids[k] != 0) { const int want = ParentIdOf(ids[k]); for (size_t j = 0; j < ids.size(); j++) if (ids[j] == want) par[k] = (int)j; }
+    if (!sk.Init(ids, par)) return false;
+    const int i5 = sk.Find(5);
+    const jp::Vec3 pp = ToJ(PedPos(p));
+    objectSpace = ((pm * raw[i5]).GetTranslation() - pp).LengthSq() < (raw[i5].GetTranslation() - pp).LengthSq();
+    world.resize(raw.size());
+    for (size_t k = 0; k < raw.size(); k++) world[k] = objectSpace ? pm * raw[k] : raw[k];
+    return (world[i5].GetTranslation() - pp).Length() < 2.0f && (world[i5].GetTranslation() - world[sk.Find(43)].GetTranslation()).Length() > 0.5f;
+}
+static float SegPointDist(const jp::Vec3& o, const jp::Vec3& d, const jp::Vec3& a, const jp::Vec3& b, jp::Vec3& onBody) {
+    jp::Vec3 c1; const float d2 = SegSegDistSq(o, o + d, a, b, c1, onBody); return std::sqrt(d2);
+}
+// where did it land? The player's shot: the aim ray. A blow: the attacker's nearest fist / foot. Anything else is an estimate from the
+// attacker's side (the game does not tell an .asi which bone a pedestrian's bullet struck).
+static void LocateHit(CPed* victim, CPed* attacker, const rdm::Skel& sk, const rdm::Pose& w, int& region, jp::Vec3& point, jp::Vec3& dir) {
+    struct S { int a, b, part, region; float r; };
+    static const S segs[] = { { 5, 8, P_HEAD, rdm::R_HEAD, .11f }, { 3, 5, P_CHEST, rdm::R_TORSO, .16f }, { 2, 3, P_PELVIS, rdm::R_TORSO, .15f },
+        { 32, 33, P_UARM_L, rdm::R_ARML, .06f }, { 33, 34, P_FARM_L, rdm::R_ARML, .05f }, { 22, 23, P_UARM_R, rdm::R_ARMR, .06f }, { 23, 24, P_FARM_R, rdm::R_ARMR, .05f },
+        { 41, 42, P_THIGH_L, rdm::R_LEGL, .09f }, { 42, 43, P_CALF_L, rdm::R_LEGL, .07f }, { 51, 52, P_THIGH_R, rdm::R_LEGR, .09f }, { 52, 53, P_CALF_R, rdm::R_LEGR, .07f } };
+    auto at = [&](int tag) { const int k = sk.Find(tag); return w[k < 0 ? sk.Find(5) : k].GetTranslation(); };
+    CVector ac = PedPos(attacker);
+    jp::Vec3 org = ToJ(ac) + jp::Vec3(0, 0, 0.5f), ray = jp::Vec3::sZero();
+    bool have = false;
+    if (attacker == FindPlayerPed(-1)) {
+        const int slot = PedActiveSlot(attacker);
+#if RD_HAS_CAM
+        if (slot >= 2 && slot <= 7) have = GameAimRay(TheCamera, attacker, org, ray);
+#endif
+        if (have) ray *= 80.0f;
+    }
+    if (!have && (at(3) - ToJ(ac)).Length() < 2.6f) {                              // a blow: the limb that is closest to the victim
+        float best = 0.6f;
+        for (int bone : { 24, 34, 44, 54 }) {
+            CVector bp; if (!GetBone(attacker, bone, bp)) continue;
+            const jp::Vec3 q = ToJ(bp);
+            for (const S& g : segs) { const float d = DistToSegment(q, at(g.a), at(g.b)); if (d < best) { best = d; ray = (at(g.a) + at(g.b)) * 0.5f - org; have = true; } }
+        }
+    }
+    if (!have) {
+        static const int table[] = { 1, 1, 1, 1, 1, 1, 2, 1, 6, 3, 8, 5, 7, 9, 0, 1 };        // mostly torso, then legs and arms, rarely the head
+        const S& g = segs[table[(GetTickCount() / 7u + (DWORD)(uintptr_t)victim) % 16]];
+        CVector hnd; if (GetBone(attacker, 24, hnd)) org = ToJ(hnd);
+        ray = ((at(g.a) + at(g.b)) * 0.5f - org) * 1.2f;
+    }
+    float best = 1.0e9f;
+    for (const S& g : segs) {
+        jp::Vec3 q; const float d = SegPointDist(org, ray, at(g.a), at(g.b), q) - g.r;
+        if (d < best) { best = d; region = g.region; point = q; }
+    }
+    dir = rdm::Unit(at(3) - ToJ(ac), jp::Vec3(0, 1, 0));
+    point -= dir * 0.08f;                                                          // on the skin, not on the bone
+}
+// true = this damage was answered here (the old "health lost in one frame" knock-down must not fire as well)
+static bool ReactToHit(CPed* p, bool isPlayer, const CVector& v, float drop) {
+    if (!cfg.rxEnabled || drop < cfg.flinchDamage || drop >= cfg.heavyDamage || InVehicle(p)) return false;
+    CEntity* ent = PedLastDamager(p);
+    if (!ent || ent == (CEntity*)p) return false;
+    static std::vector<CPed*> all; if (!EnumPeds(all)) { all.clear(); all.push_back(FindPlayerPed(-1)); }
+    CPed* attacker = nullptr;
+    for (CPed* q : all) if ((CEntity*)q == ent) { attacker = q; break; }           // only bullets and blows from peds, not cars or fire
+    if (!attacker) return false;
+    static rdm::Skel sk; static rdm::Pose w, raw; bool os;
+    if (!UprightRead(p, sk, w, raw, os)) return false;
+    int region = rdm::R_TORSO; jp::Vec3 point = w[sk.Find(4)].GetTranslation(), dir(0, 1, 0);
+    LocateHit(p, attacker, sk, w, region, point, dir);
+    Upr& u = g_upr[p];
+    const float sev = std::min(1.0f, drop / 35.0f);
+    u.inj.Hit(sk, w, region, point, dir, sev);
+    u.player = isPlayer;
+    const DWORD now = GetTickCount();
+    const bool legs = region == rdm::R_LEGL || region == rdm::R_LEGR;
+    const float need = (isPlayer ? cfg.playerStaggerDamage : cfg.staggerDamage) * (legs ? 0.75f : 1.0f);
+    if (drop >= need && (int)(now - u.staggerCd) >= 0) {
+        g_why = "hit reaction (stagger)";
+        const jp::Vec3 push = ToJ(v) * cfg.velUnits + dir * (0.6f + 1.2f * sev);
+        if (Rag* r = StartRagdoll(p, cfg.recoverAfter, ToC(push))) {
+            u.staggerCd = now + (DWORD)(cfg.staggerCooldown * 1000.0f);
+            MakeStagger(*r);
+            static const int part[rdm::R_COUNT] = { P_HEAD, P_CHEST, P_UARM_L, P_UARM_R, P_THIGH_L, P_THIGH_R };
+            NoteHit(*r, part[region], point, dir, sev);
+        }
+    }
+    return true;
+}
+static void InjuryTick(CPed* p, bool isPlayer, float dt) {
+    auto it = g_upr.find(p);
+    const float hp = p->m_fHealth;
+    if (it == g_upr.end()) {
+        if (!cfg.rxEnabled || !cfg.injuredMove || hp <= 0.0f || hp >= 35.0f) return;   // badly hurt by anything: limps as well
+        it = g_upr.emplace(p, Upr{}).first;
+    }
+    Upr& u = it->second;
+    u.player = isPlayer;
+    const jp::Vec3 pos = ToJ(PedPos(p));
+    jp::Vec3 step = u.haveLast ? pos - u.last : jp::Vec3::sZero(); step.SetZ(0.0f);
+    u.last = pos; u.haveLast = true;
+    const float sp = dt > 0.0f ? step.Length() / dt : 0.0f;
+    if (sp < 15.0f) u.speed += (sp - u.speed) * (1.0f - std::exp(-dt / 0.1f));          // (a teleport is not a sprint)
+    u.health = hp; u.pending = std::min(0.1f, u.pending + dt);
+    u.inj.Heal(dt, std::max(0.0f, hp / 100.0f));
+    if (hp <= 0.0f || InVehicle(p) || (!u.inj.Active() && hp >= 45.0f && u.inj.hitAge > 10.0f)) g_upr.erase(it);
+}
+static void InjuryRender(CPed* p) {
+    auto it = g_upr.find(p);
+    if (it == g_upr.end() || !cfg.enabled || !cfg.rxEnabled || InVehicle(p) || p->m_fHealth <= 0.0f) return;
+    Upr& u = it->second;
+    if (!u.inj.Active() && u.health >= 35.0f) return;
+    static rdm::Skel sk; static rdm::Pose game, raw, out; bool os;
+    if (!UprightRead(p, sk, game, raw, os)) return;
+    if (u.raw.size() == raw.size()) {                                                    // not re-animated since we wrote it
+        bool same = true;
+        for (size_t k = 0; same && k < raw.size(); k++) same = (raw[k].GetTranslation() - u.raw[k].GetTranslation()).LengthSq() <= 1e-10f && (raw[k].GetAxisY() - u.raw[k].GetAxisY()).LengthSq() <= 1e-10f;
+        if (same) return;
+    }
+    const rdm::SegPose m = rdm::Measure(sk, game);
+    if (m.dir[rdm::CHEST].GetZ() < 0.5f || m.dir[rdm::THL].GetZ() > -0.35f || m.dir[rdm::THR].GetZ() > -0.35f) return;   // sitting, crouching, swimming: leave it
+    const rdm::Calib cal = CalibFor(p, sk, game);
+    if (!cal.ok) return;
+    rdm::UprightIn in;
+    in.dt = u.pending; u.pending = 0.0f; in.speed = u.speed; in.moving = u.speed > 0.35f; in.health01 = std::min(1.0f, p->m_fHealth / 100.0f);
+    in.heading = HeadingOf(m); in.strength = std::min(1.0f, cfg.rxStrength);
+    const int slot = PedActiveSlot(p);
+    in.armsBusy = slot >= 2 && slot <= 9;
+    rdm::Injury inj = u.inj;
+    if (!cfg.injuredMove) { for (float& s : inj.sev) s = 0.0f; in.health01 = 1.0f; }     // flinch and hand-to-wound only
+    rdm::Upright(sk, cal, game, inj, in, out);
+    if (cfg.injuredMove) u.inj = inj;
+    else { u.inj.hitAge = inj.hitAge; u.inj.clock = inj.clock; u.inj.stride = inj.stride; }
+    jp::Mat44 pm; if (!PedMatrix(p, pm)) return;
+    const jp::Mat44 inv = pm.Inversed();
+    u.raw.resize(out.size());
+    for (size_t k = 0; k < out.size(); k++) u.raw[k] = os ? inv * out[k] : out[k];
+    WriteSkeleton((RpClump*)PedClumpPtr(p), u.raw);
+}
+// a player with a hurt leg cannot sprint
+template <class PD> static void ClearSprintButton() {
+    if constexpr (requires(PD* pad) { pad->NewState.ButtonCross; }) { if (PD* pad = PD::GetPad(0)) pad->NewState.ButtonCross = 0; }
+}
+template <class P> static void CapMoveRatio(P* p) {
+    if constexpr (requires { p->m_pPlayerData->m_fMoveBlendRatio; }) { if (p->m_pPlayerData && p->m_pPlayerData->m_fMoveBlendRatio > 1.0f) p->m_pPlayerData->m_fMoveBlendRatio = 1.0f; }
+}
+static void InjuryInput() {
+    if (!cfg.enabled || !cfg.rxEnabled || !cfg.injuredMove || !cfg.rxSlow) return;
+    CPed* pl = FindPlayerPed(-1);
+    if (!pl || InVehicle(pl)) return;
+    auto it = g_upr.find(pl);
+    if (it == g_upr.end() || it->second.inj.Leg() < 0.45f) return;
+#if RD_HAS_PAD
+    ClearSprintButton<CPad>();
+#endif
+    CapMoveRatio(pl);
+}
+
 // ---- v2.8: vehicle-aware stepping, render interpolation ----
 // The speed of the fastest vehicle that is close to a ragdoll (per ragdoll in Rag::nearVehSpeed, and the maximum as the return value).
 // A vehicle moves its collision box 0.3-0.5 m per 1/60 s step at 20-30 m/s; the thin limb capsules are then hit "from inside" and the
@@ -4861,7 +5084,7 @@ static void Process() {
     if (now + 500 < g_lastN) {                                            // the game clock went backwards: a save was loaded. Every ped pointer is stale.
         Log("game time went backwards (save loaded?) - dropping all ragdolls without touching the peds");
         for (Rag* r : g_rags) DestroyRag(r);
-        g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies();
+        g_rags.clear(); g_mem.clear(); g_upr.clear(); g_requests.clear(); ClearProxies();
     }
     float dt = GameFrameDt(now, g_lastN);
     g_lastN = now;
@@ -4899,6 +5122,7 @@ static void Process() {
     live.insert(player);
     for (size_t i = 0; i < g_rags.size();) { if (!live.count(g_rags[i]->ped)) { DestroyRag(g_rags[i]); g_rags.erase(g_rags.begin() + i); } else i++; }
     for (auto it = g_mem.begin(); it != g_mem.end();) { if (!live.count(it->first)) it = g_mem.erase(it); else ++it; }
+    for (auto it = g_upr.begin(); it != g_upr.end();) { if (!live.count(it->first)) it = g_upr.erase(it); else ++it; }
 
     if (!cfg.enabled) { EndAll(true); ClearProxies(); return; }
     if (dt <= 0.0f) return;                                               // game paused
@@ -4932,6 +5156,7 @@ static void Process() {
         if (p && InVehicle(p)) { g_mem[p].vehUntil = now + 1500; continue; }      // a ped leaving a moving car carries its speed: not a launch
         if (!Eligible(p, player, playerPos, localOnly)) continue;
         PedMem& m = g_mem[p];
+        bool heldPose = false;
         CVector v = PedVel(p);
         float hp = p->m_fHealth;
         bool alive = hp > 0.0f;
@@ -4944,7 +5169,18 @@ static void Process() {
         if (Rag* gr = FindRag(p); gr && gr->phase != 0 && m.init) {
             CVector hv;
             const bool hurt = !alive || (!immune && ((cfg.onDamage && m.health - hp >= cfg.damageThreshold) || VehicleHit(p, v, hv)));
-            if (hurt) for (size_t k = 0; k < g_rags.size(); k++) if (g_rags[k] == gr) { FinishRag(k, false); break; }
+            if (hurt) for (size_t k = 0; k < g_rags.size(); k++) if (g_rags[k] == gr) {
+                static rdm::Pose held; held.clear();
+                if (gr->phase < 3 && gr->guRaw.size() == gr->guPose.size()) {      // the pose that is on screen
+                    jp::Mat44 pm; held = gr->guRaw;
+                    if (gr->objectSpace && PedMatrix(p, pm)) for (auto& x : held) x = pm * x;
+                }
+                const bool os = gr->objectSpace;
+                FinishRag(k, false);
+                if (!held.empty()) GuHoldPose(p, held, os);
+                heldPose = !held.empty();
+                break;
+            }
         }
 
         if (!FindRag(p) && m.init) {
@@ -4962,6 +5198,9 @@ static void Process() {
                 if (m.constFrames >= 3) m.scriptUntil = now + 800;
             }
             bool scriptRecent = (int)(m.scriptUntil - now) > 0;           // a script set this ped's velocity a moment ago: never the cause of a fall trigger
+
+            // v4.0: a bullet / blow that is not heavy enough to throw the ped: stagger or flinch (handled = the old damage trigger stays out)
+            const bool handled = alive && !immune && ReactToHit(p, p == player, v, (m.health - hp) + std::max(0.0f, m.armour - p->m_fArmour));
 
             // Death.
             if (cfg.onDeath && !alive && (m.wasAlive || m.deathRetry > 0)) {
@@ -4983,14 +5222,15 @@ static void Process() {
                 StartRagdoll(p, cfg.recoverAfter, Scale3(v, cfg.velUnits));
             }
             // Damage: a big chunk of health lost in one frame (explosion, rocket, heavy gunfire, hard melee).
-            else if (alive && !immune && cfg.onDamage && m.health - hp >= cfg.damageThreshold) {
+            else if (alive && !immune && !handled && cfg.onDamage && m.health - hp >= cfg.damageThreshold) {
                 g_why = "damage (health lost in one frame)";
                 StartRagdoll(p, cfg.recoverAfter, DamageVel(p, v, m.health - hp));
             }
             // Vehicle hit.
             else if (alive && !immune && VehicleHit(p, v, hv)) {
                 g_why = "vehicle hit";
-                StartRagdoll(p, cfg.recoverAfter, hv);
+                const bool slow = cfg.rxEnabled && std::sqrt(hv.x * hv.x + hv.y * hv.y + hv.z * hv.z) < cfg.stumbleSpeed * 0.6f;
+                if (Rag* r = StartRagdoll(p, cfg.recoverAfter, hv); r && slow) MakeStagger(*r);
             }
 
             // Debug aid (Debug / Verbose=1): a clear velocity change that did NOT start a ragdoll. If a wind blow still does nothing,
@@ -5021,8 +5261,11 @@ static void Process() {
             }
         }
 
+        if (heldPose && !FindRag(p)) LockPedHierarchy(p, false);
+        InjuryTick(p, p == player, dt);
         m.vel = v;
         m.health = hp;
+        m.armour = p->m_fArmour;
         m.wasAlive = alive;
         m.init = true;
     }
@@ -5113,7 +5356,7 @@ static void Process() {
 // runs right before a ped is drawn: re-apply the pose in case the game recomputed the skeleton after our update
 static void PedRenderHook(CPed* ped) {
     Rag* r = FindRag(ped);
-    if (!r) return;
+    if (!r) { InjuryRender(ped); return; }
     if (r->phase != 0) { GuRender(*r); return; }                           // get-up
     if (!r->hasPose) return;
     // Keep GTA from rebuilding the animation matrices between our Process hook and render.
@@ -5142,7 +5385,7 @@ __declspec(dllexport) int  __cdecl Ragdoll_IsActive(void* ped) { return ped && F
 static void WriteLogHeader() {
     FILE* f = fopen(g_logPath.c_str(), "w");
     if (!f) return;
-    fprintf(f, "RagdollJolt v2.9 - what this Plugin SDK build supports (1 = yes, 0 = feature off / ragdoll cannot start)\n");
+    fprintf(f, "RagdollJolt v4.0 - what this Plugin SDK build supports (1 = yes, 0 = feature off / ragdoll cannot start)\n");
     fprintf(f, "skeleton matrices (animation hierarchy):  %d\n", (int)kSkeletonOk);
     fprintf(f, "ped matrix (right/up/at/pos):             %d\n", (int)kHasPedMatrix<CPed>);
     fprintf(f, "move the ped (SetPosn / matrix pos):      %d\n", (int)kCanSetPos<CPed>);
@@ -5173,7 +5416,7 @@ static void WriteLogHeader() {
 // Drops everything the plugin owns WITHOUT touching any ped (after a game restart / load / at shutdown their memory may be gone).
 static void DropEverything() {
     for (Rag* r : g_rags) DestroyRag(r);
-    g_rags.clear(); g_mem.clear(); g_requests.clear(); ClearProxies();
+    g_rags.clear(); g_mem.clear(); g_upr.clear(); g_requests.clear(); ClearProxies();
 }
 template <class EV> static void HookShutdown() {
     if constexpr (requires { EV::shutdownRwEvent += DropEverything; }) EV::shutdownRwEvent += DropEverything;
